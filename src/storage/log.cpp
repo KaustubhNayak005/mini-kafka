@@ -50,6 +50,7 @@ Log::Log(fs::path dir, LogOptions options) : dir_(std::move(dir)), options_(opti
     } else {
         segments_.push_back(Segment::recover(dir_, bases.back(), options_.index_interval_bytes));
         truncated_bytes_ = segments_.back()->truncated_bytes();
+        damaged_copy_ = segments_.back()->damaged_copy();
     }
 
     const Mark end = end_mark_locked();

@@ -71,6 +71,8 @@ public:
 
     size_t segment_count() const;
     uint64_t truncated_bytes() const { return truncated_bytes_; }  // cut off at startup
+    // Set if that was damage and not just a half-written end: a copy of it.
+    const std::filesystem::path& damaged_copy() const { return damaged_copy_; }
 
 private:
     // A point in the log that knows which file and byte it falls on.
@@ -99,6 +101,7 @@ private:
     std::atomic<uint64_t> readable_offset_{0};
     std::atomic<uint64_t> synced_offset_{0};
     uint64_t truncated_bytes_ = 0;
+    std::filesystem::path damaged_copy_;
 };
 
 }  // namespace mk

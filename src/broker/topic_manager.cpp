@@ -131,9 +131,14 @@ std::shared_ptr<const Topic> TopicManager::open(const std::string& name, const p
     topic->config = config;
     for (uint32_t p = 0; p < config.partitions; ++p) {
         topic->partitions.push_back(std::make_unique<Log>(dir_ / name / std::to_string(p), options_));
-        if (const uint64_t cut = topic->partitions.back()->truncated_bytes(); cut > 0) {
-            std::fprintf(stderr, "recovered %s/%u: cut off %llu bytes of an unfinished write\n", name.c_str(), p,
-                         static_cast<unsigned long long>(cut));
+        const Log& log = *topic->partitions.back();
+        if (log.truncated_bytes() == 0) continue;
+        const auto cut = static_cast<unsigned long long>(log.truncated_bytes());
+        if (log.damaged_copy().empty()) {
+            std::fprintf(stderr, "recovered %s/%u: cut off %llu bytes of an unfinished write\n", name.c_str(), p, cut);
+        } else {
+            std::fprintf(stderr, "WARNING: %s/%u was damaged: cut off the last %llu bytes, copy kept in %s\n",
+                         name.c_str(), p, cut, log.damaged_copy().c_str());
         }
     }
     return topic;

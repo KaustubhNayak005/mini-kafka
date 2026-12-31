@@ -82,6 +82,8 @@ public:
     uint64_t next_offset() const { return next_offset_; }
     uint64_t size() const { return size_; }
     uint64_t truncated_bytes() const { return truncated_bytes_; }  // cut off by recover()
+    // Where recover() kept what it cut off, or empty if it was not worth keeping.
+    const std::filesystem::path& damaged_copy() const { return damaged_copy_; }
     int64_t modified_ms() const;
 
     // A position at or before `offset` that is quick to look up.
@@ -115,6 +117,7 @@ private:
     uint32_t index_interval_;
     uint64_t size_ = 0;
     uint64_t truncated_bytes_ = 0;
+    std::filesystem::path damaged_copy_;
     UniqueFd log_fd_;
     UniqueFd index_fd_;
     std::vector<IndexEntry> index_;

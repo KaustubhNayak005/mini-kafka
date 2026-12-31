@@ -225,6 +225,7 @@ TEST(LogRecovery, KeepsACopyWhenGoodRecordsFollowTheDamage) {
     EXPECT_EQ(log.end_offset(), 2u);
     const auto copies = files_with(dir.path(), ".damaged");
     ASSERT_EQ(copies.size(), 1u);
+    EXPECT_EQ(log.damaged_copy(), copies.front());
     EXPECT_EQ(read_file(copies.front()), bytes.substr(2 * record_size));
 }
 
@@ -238,6 +239,7 @@ TEST(LogRecovery, HalfWrittenEndLeavesNoCopy) {
     fs::resize_file(path, fs::file_size(path) - 3);
     const Log log(dir.path(), {});
     EXPECT_EQ(log.end_offset(), 4u);
+    EXPECT_TRUE(log.damaged_copy().empty());
     EXPECT_TRUE(files_with(dir.path(), ".damaged").empty());
 }
 
