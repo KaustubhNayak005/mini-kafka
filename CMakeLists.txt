@@ -39,6 +39,9 @@ add_library(mk_storage STATIC
 target_include_directories(mk_storage PUBLIC src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mk_storage PUBLIC Threads::Threads)
 
+add_library(mk_protocol STATIC src/protocol/messages.cpp)
+target_link_libraries(mk_protocol PUBLIC mk_storage)
+
 if(MK_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
