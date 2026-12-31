@@ -199,4 +199,40 @@ Record Log::read_one(uint64_t offset) const {
     return std::move(records.front());
 }
 
+size_t Log::enforce_retention(int64_t now) {
+    if (options_.retention_bytes < 0 && options_.retention_ms < 0) return 0;
+
+    std::vector<std::shared_ptr<Segment>> expired;
+    {
+        std::lock_guard flush_lock(flush_mutex_);
+        std::lock_guard lock(mutex_);
+        if (failed_) return 0;
+        const auto too_old = [&](const Segment& s) {
+            return options_.retention_ms >= 0 && now - s.modified_ms() > options_.retention_ms;
+        };
+        // A quiet topic would otherwise keep its last segment for ever.
+        const Mark end = end_mark_locked();
+        if (end.position > 0 && readable_.offset == end.offset && too_old(*segments_.back())) {
+            roll_locked();
+            synced_offset_.store(end.offset, std::memory_order_release);
+            set_readable_locked(end_mark_locked());
+        }
+
+        uint64_t total = 0;
+        for (const auto& segment : segments_) total += segment->size();
+        while (segments_.size() > 1 && segments_.front()->base_offset() < readable_.segment_base) {
+            const Segment& oldest = *segments_.front();
+            const bool too_big = options_.retention_bytes >= 0 &&
+                                 total - oldest.size() >= static_cast<uint64_t>(options_.retention_bytes);
+            if (!too_big && !too_old(oldest)) break;
+            total -= oldest.size();
+            expired.push_back(segments_.front());
+            segments_.erase(segments_.begin());
+        }
+    }
+    // Readers holding a slice keep the file open until they are done with it.
+    for (const auto& segment : expired) segment->remove_files();
+    return expired.size();
+}
+
 }  // namespace mk

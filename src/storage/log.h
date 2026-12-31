@@ -65,6 +65,10 @@ public:
 
     void flush();
 
+    // Deletes whole old segments according to the retention settings. The one
+    // being written is never deleted. Returns how many went.
+    size_t enforce_retention(int64_t now);
+
     size_t segment_count() const;
     uint64_t truncated_bytes() const { return truncated_bytes_; }  // cut off at startup
 
