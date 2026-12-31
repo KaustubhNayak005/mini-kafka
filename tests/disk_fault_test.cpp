@@ -203,3 +203,24 @@ TEST_F(DiskFault, AWriteThatCannotBeUndoneStopsThePartition) {
     EXPECT_EQ(append(log, 10), next);
     EXPECT_EQ(count(log), next + 1);
 }
+
+// The messages are all there; only the indexes cannot be written.
+TEST_F(DiskFault, StartsOnAFullDisk) {
+    {
+        Log log(dir_.path(), options(FsyncMode::kNever));
+        for (int i = 0; i < 30; ++i) append(log, 100);
+        ASSERT_GT(log.segment_count(), 2u);
+    }
+    for (const auto& entry : fs::directory_iterator(dir_.path())) {
+        if (entry.path().extension() == ".index") fs::remove(entry.path());
+    }
+    on_pwrite = [](int fd, const void*, size_t, off_t) -> std::optional<ssize_t> {
+        if (path_of(fd).ends_with(".index")) return fail(ENOSPC);
+        return std::nullopt;
+    };
+    Log log(dir_.path(), options(FsyncMode::kNever));
+    EXPECT_EQ(count(log), 30u);
+    work_again();
+    for (int i = 0; i < 30; ++i) append(log, 100);
+    EXPECT_EQ(count(log), 60u);
+}

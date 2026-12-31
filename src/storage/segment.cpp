@@ -91,7 +91,8 @@ std::shared_ptr<Segment> Segment::open_sealed(const std::filesystem::path& dir, 
     segment->next_offset_ = next_offset;
     if (!segment->load_index()) {
         segment->rebuild_index();
-        segment->write_whole_index();
+        segment->save_index();
+        segment->index_fd_.reset();
     }
     return segment;
 }
@@ -118,7 +119,7 @@ std::shared_ptr<Segment> Segment::recover(const std::filesystem::path& dir, uint
     // Whatever survived may only be in Linux's memory. Make it durable before
     // anyone is told it exists.
     sync_file(segment->log_fd_.get());
-    segment->write_whole_index();
+    segment->save_index();
     return segment;
 }
 
@@ -170,12 +171,11 @@ void Segment::sync() {
 
 void Segment::seal() {
     sync_file(log_fd_.get());
+    if (index_entries_written_ != index_.size()) save_index();
     try {
-        if (index_entries_written_ != index_.size()) write_whole_index();
         if (index_fd_.valid()) sync_file(index_fd_.get());
     } catch (const Error&) {
-        // It is only a shortcut. What is missing or wrong in the file is
-        // noticed when it is loaded, and rebuilt.
+        // See save_index().
     }
     index_fd_.reset();
 }
@@ -281,10 +281,18 @@ bool Segment::good_record_after_damage(uint64_t file_end) const {
     return scanner.next();
 }
 
-void Segment::write_whole_index() {
-    index_fd_ = open_file(index_path_, O_RDWR | O_CREAT | O_TRUNC);
-    pwrite_all(index_fd_.get(), {reinterpret_cast<const char*>(index_.data()), index_.size() * sizeof(IndexEntry)}, 0);
-    index_entries_written_ = index_.size();
+// Writes the whole index file. If that fails, for example on a full disk, life
+// goes on: the index in memory is right, the next append() or seal() tries
+// again, and what is missing or wrong in the file is noticed when it is loaded.
+void Segment::save_index() {
+    index_entries_written_ = 0;
+    try {
+        index_fd_ = open_file(index_path_, O_RDWR | O_CREAT | O_TRUNC);
+        const std::string_view entries(reinterpret_cast<const char*>(index_.data()),
+                                       index_.size() * sizeof(IndexEntry));
+        pwrite_all(index_fd_.get(), entries, 0);
+        index_entries_written_ = index_.size();
+    } catch (const Error&) {}
 }
 
 }  // namespace mk

@@ -110,7 +110,7 @@ private:
     bool load_index();
     void rebuild_index();
     bool good_record_after_damage(uint64_t file_end) const;
-    void write_whole_index();
+    void save_index();
 
     std::filesystem::path log_path_;
     std::filesystem::path index_path_;
