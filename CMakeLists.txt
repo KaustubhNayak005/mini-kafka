@@ -46,6 +46,7 @@ add_library(mk_network STATIC src/network/server.cpp src/network/worker_pool.cpp
 target_link_libraries(mk_network PUBLIC mk_storage)
 
 add_library(mk_broker STATIC
+  src/broker/group_coordinator.cpp
   src/broker/offset_store.cpp
   src/broker/topic_manager.cpp)
 target_link_libraries(mk_broker PUBLIC mk_protocol mk_network)
