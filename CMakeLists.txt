@@ -15,6 +15,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MK_BUILD_TESTS "Build the tests" ON)
+option(MK_BUILD_BENCH "Build the benchmark" ON)
 option(MK_WERROR "Treat compiler warnings as errors" OFF)
 set(MK_SANITIZE "" CACHE STRING "Sanitizers to build with: 'address,undefined' or 'thread'")
 
@@ -63,6 +64,11 @@ target_link_libraries(mk_client PUBLIC mk_protocol)
 
 add_executable(minikafka cli/main.cpp)
 target_link_libraries(minikafka PRIVATE mk_client)
+
+if(MK_BUILD_BENCH)
+  add_executable(minikafka-bench bench/main.cpp)
+  target_link_libraries(minikafka-bench PRIVATE mk_client)
+endif()
 
 if(MK_BUILD_TESTS)
   enable_testing()
