@@ -147,7 +147,9 @@ sequenceDiagram
 
 - **Order.** A connection has one request in progress at a time, so its answers come in order and handlers need no locks per connection.
 - **Backpressure.** While a request is in progress, only a little of the next one is read. The kernel's buffers then fill up, and TCP slows the sender down. A client that does not read its answers holds up only itself.
-- **Limits.** Frame size and number of connections are capped. A frame that claims to be larger ends the connection before memory is reserved for it.
+- **Taking turns.** A connection may move 1 MB in or 2 MB out, then the others get their turn. Otherwise one client with a fast network and a lot to do could keep the only network thread for itself.
+- **Limits.** Frame size, number of connections and the memory for large requests are capped. A frame that claims to be larger ends the connection before memory is reserved for it.
+- **Standing still.** A client that stops for 60 seconds in the middle of a request or an answer is cut off. It would hold on to memory, or to a deleted segment whose disk space cannot be freed until the last reader lets go. An idle connection may stay open for ever.
 
 ### Long polling without lost wake-ups
 

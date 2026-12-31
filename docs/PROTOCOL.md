@@ -251,6 +251,8 @@ After an error the connection can still be used, except when the two sides no lo
 - After error 1 (malformed request) and error 3 (unsupported version), the broker sends the answer and then hangs up.
 - A frame larger than the broker accepts gets no answer at all, only a closed connection. The limit is 32 MiB, or 1 MiB more than `--max-message-bytes` if that is larger.
 
+The broker also hangs up on a client that makes no progress for 60 seconds in the middle of sending a frame or receiving an answer, and on the one with the largest unfinished frame if all clients together fill more than 512 MiB with large frames.
+
 ## Worked example
 
 Saving one message with key `k` and value `hello` to partition 0 of the topic `orders`, with timestamp 1700000000000 and correlation id 7.
