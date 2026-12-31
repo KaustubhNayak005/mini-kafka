@@ -218,6 +218,7 @@ Handlers should therefore cope with repeats, for example by remembering the IDs 
 ## How it is tested
 
 - **Unit tests** for every layer. Recovery is tested by cutting a file at every possible byte and by damaging every byte in turn.
+- **A failing disk**: tests replace `write`, `fsync` and others with versions that fail on request, at the worst possible moment.
 - **Random input** against every decoder: bad bytes must give an error, never a crash.
 - **Sanitizers**: all tests also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
 - **Crash tests** start the real server, send messages, stop it with `kill -9` at random moments, restart it and check that every confirmed message is still there.
