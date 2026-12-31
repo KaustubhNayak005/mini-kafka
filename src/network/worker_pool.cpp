@@ -6,7 +6,12 @@ namespace mk::net {
 
 WorkerPool::WorkerPool(size_t threads) {
     threads_.reserve(threads);
-    for (size_t i = 0; i < std::max<size_t>(threads, 1); ++i) threads_.emplace_back([this] { work(); });
+    try {
+        for (size_t i = 0; i < std::max<size_t>(threads, 1); ++i) threads_.emplace_back([this] { work(); });
+    } catch (...) {
+        stop();  // the threads that did start must end before they are destroyed
+        throw;
+    }
 }
 
 void WorkerPool::submit(std::function<void()> job) {
