@@ -308,3 +308,78 @@ TEST_F(GroupTest, IfTheDeadLetterCannotBeSavedTheMessageStays) {
     fs::remove_all(dir_.path() / "topics" / "orders.dlq");
     EXPECT_TRUE(nack(1, 0).dead_lettered);
 }
+
+TEST_F(GroupTest, StartsAtTheOldestMessageLeftAfterRetention) {
+    options_.segment_bytes = 200;
+    options_.retention_bytes = 300;
+    restart();
+    topics_->create("orders", {1, 5, 10});
+    fill("orders", 0, 50);
+    join(1);
+    commit(1, 2);
+    nack(1, 2);
+    Log& log = topics_->get("orders")->partition(0);
+    ASSERT_GT(log.enforce_retention(now_ms()), 0u);
+    ASSERT_GT(log.start_offset(), 2u);
+
+    const auto a = join_full(1).assignments.at(0);
+    EXPECT_EQ(a.offset, log.start_offset());
+    EXPECT_EQ(a.attempts, 0u);  // those failures belonged to a message that is gone
+    EXPECT_EQ(describe().lag(), 50 - log.start_offset());
+    EXPECT_EQ(error_of([&] { nack(1, 2); }), ErrorCode::kOffsetOutOfRange);
+    EXPECT_EQ(error_of([&] { commit(1, 2); }), ErrorCode::kOffsetOutOfRange);
+    EXPECT_NO_THROW(commit(1, a.offset));
+    EXPECT_EQ(describe().committed, a.offset);
+}
+
+TEST_F(GroupTest, StartsAtTheEndIfTheLogIsShorterThanTheCommit) {
+    topics_->create("orders", {});
+    fill("orders", 0, 10);
+    join(1);
+    commit(1, 10);
+    close();
+    cut_log(0, 10, 5);
+    open();
+    EXPECT_EQ(join_full(1).assignments.at(0).offset, 5u);
+}
+
+TEST_F(GroupTest, DescribeShowsPartitionsNobodyTouched) {
+    topics_->create("orders", {2, 5, 10});
+    fill("orders", 1, 3);
+    EXPECT_EQ(groups_->describe({"never-seen", "orders"}).partitions.size(), 2u);
+    EXPECT_FALSE(describe(1).committed.has_value());
+    EXPECT_EQ(describe(1).lag(), 3u);
+    EXPECT_FALSE(describe(1).owned);
+}
+
+TEST_F(GroupTest, ConsumersComingAndGoingNeverShareAPartition) {
+    topics_->create("orders", {4, 3, 0});
+    for (uint32_t p = 0; p < 4; ++p) fill("orders", p, 20);
+    std::array<std::atomic<int>, 4> holders{};
+    std::atomic<int> turns{0};
+    std::vector<std::thread> threads;
+    for (uint64_t c = 1; c <= 4; ++c) {
+        threads.emplace_back([&, c] {
+            for (int round = 0; round < 60; ++round) {
+                const auto index = static_cast<uint32_t>((c + static_cast<uint64_t>(round)) % 2);
+                JoinGroupResponse mine;
+                if (error_of([&] { mine = join_full(c, index, 2); }) != ErrorCode::kNone) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                for (const auto& a : mine.assignments) EXPECT_EQ(holders[a.partition].fetch_add(1), 0);
+                for (const auto& a : mine.assignments) {
+                    if (a.offset < 20) nack(c, a.offset, "x", a.partition);
+                    commit(c, std::min<uint64_t>(a.offset + 1, 20), a.partition);
+                    groups_->describe({"g", "orders"});
+                }
+                for (const auto& a : mine.assignments) --holders[a.partition];
+                groups_->release(c);
+                ++turns;
+            }
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_GT(turns, 0);
+    for (uint32_t p = 0; p < 4; ++p) EXPECT_FALSE(describe(p).owned);
+}
