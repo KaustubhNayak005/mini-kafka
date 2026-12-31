@@ -65,6 +65,11 @@ Usage: minikafka [--host HOST] [--port PORT] COMMAND
                                 processed, to try out retries (needs --group)
       --details                 Also show partition, offset, time, key and headers
 
+  group describe GROUP TOPIC    How far a group has got, and how far it is behind
+  group seek GROUP TOPIC PARTITION OFFSET
+                                Make a group continue at OFFSET (stop its
+                                consumers first)
+
 HOST defaults to 127.0.0.1 and PORT to 9092.
 Exit status: 0 = fine, 1 = something failed, 2 = the command was wrong.
 )";
@@ -480,6 +485,43 @@ int consume(const client::ClientOptions& options, const std::string& topic, cons
     return consume_group(std::move(consumer_options), arguments);
 }
 
+int group_describe(client::Client& broker, const std::string& group, const std::string& topic) {
+    std::vector<std::vector<std::string>> rows{{"PARTITION", "COMMITTED", "END", "LAG", "ATTEMPTS", "CONSUMER"}};
+    for (const auto& p : broker.describe_group(group, topic).partitions) {
+        rows.push_back({std::to_string(p.partition), p.committed ? std::to_string(*p.committed) : "-",
+                        std::to_string(p.end_offset), std::to_string(p.lag()), std::to_string(p.attempts),
+                        p.owned ? "connected" : "-"});
+    }
+    print_table(rows);
+    return 0;
+}
+
+int group_seek(client::Client& broker, const std::string& group, const std::string& topic, uint32_t partition,
+               uint64_t offset) {
+    const uint32_t partitions = broker.describe_topic(topic).config.partitions;
+    if (partition >= partitions) {
+        throw Error(ErrorCode::kInvalidArgument, topic + " has only " + std::to_string(partitions) +
+                                                     (partitions == 1 ? " partition" : " partitions"));
+    }
+    // With as many members as partitions, member p owns exactly partition p.
+    protocol::JoinGroupRequest join;
+    join.group = group;
+    join.topic = topic;
+    join.member_index = partition;
+    join.member_count = partitions;
+    broker.join_group(join);
+
+    protocol::CommitRequest commit;
+    commit.group = group;
+    commit.topic = topic;
+    commit.partition = partition;
+    commit.offset = offset;
+    broker.commit(commit);
+    std::cout << "group " << group << " continues at offset " << offset << " of " << topic << " partition " << partition
+              << '\n';
+    return 0;
+}
+
 int run(int argc, char** argv) {
     const Arguments arguments(argc, argv);
     if (arguments.has("--help")) {
@@ -520,6 +562,11 @@ int run(int argc, char** argv) {
            {"--group", "--member", "--from-beginning", "--max-messages", "--exit-when-idle", "--fail-if-contains",
             "--details"})) {
         return consume(options, words[1], arguments);
+    }
+    if (is({"group", "describe"}, 2)) return group_describe(broker, words[2], words[3]);
+    if (is({"group", "seek"}, 4)) {
+        return group_seek(broker, words[2], words[3], parse_number<uint32_t>(words[4], "PARTITION"),
+                          parse_number<uint64_t>(words[5], "OFFSET"));
     }
     throw UsageError("unknown command '" + words.front() + (words.size() > 1 ? " " + words[1] : "") + "'");
 }
