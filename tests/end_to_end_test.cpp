@@ -167,3 +167,54 @@ TEST_F(EndToEnd, TwoMembersShareThePartitions) {
     }
     EXPECT_EQ(distinct.size(), 100u);
 }
+
+TEST_F(EndToEnd, SamePlaceInTheGroupIsRefusedUntilItsOwnerLeaves) {
+    create_topic("t");
+    produce("t", 0, numbers(0, 4));
+    auto first = std::make_unique<Consumer>(group("t"));
+    first->commit(take(*first, 4)[1]);
+
+    ConsumerOptions impatient = group("t");
+    impatient.rejoin_timeout = 30ms;
+    Consumer second(impatient);
+    EXPECT_EQ(error_of([&] { second.poll(); }), ErrorCode::kPartitionOwned);
+
+    first.reset();
+    ASSERT_TRUE(eventually([&] { return broker_->connection_count() == 1; }));
+    EXPECT_EQ(values_of(take(second, 2)), numbers(2, 4));
+}
+
+TEST_F(EndToEnd, TakesOverFromAConsumerThatIsJustLeaving) {
+    create_topic("t");
+    produce("t", 0, {"m"});
+    for (int i = 0; i < 20; ++i) {
+        // The broker may still be busy releasing the previous one.
+        Consumer consumer(group("t"));
+        EXPECT_EQ(values_of(take(consumer, 1)), Values{"m"}) << "round " << i;
+    }
+}
+
+TEST_F(EndToEnd, MoreMembersThanPartitions) {
+    create_topic("t");
+    produce("t", 0, {"m"});
+    Consumer idle(group("t", 1, 2));
+    EXPECT_TRUE(idle.poll().empty());
+    EXPECT_TRUE(idle.partitions().empty());
+    Consumer working(group("t", 0, 2));
+    EXPECT_EQ(take(working, 1).size(), 1u);
+}
+
+TEST_F(EndToEnd, WaitingConsumerGetsANewMessageWithoutDelay) {
+    create_topic("t", 2);
+    ConsumerOptions options = group("t");
+    options.max_wait = 30s;
+    Consumer consumer(options);
+    std::thread later([&] {
+        std::this_thread::sleep_for(50ms);
+        produce("t", 1, {"finally"});
+    });
+    const auto start = Clock::now();
+    EXPECT_EQ(values_of(consumer.poll()), Values{"finally"});
+    EXPECT_LT(Clock::now() - start, 10s);  // far less than max_wait; generous for slow machines
+    later.join();
+}
