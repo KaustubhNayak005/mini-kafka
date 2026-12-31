@@ -38,6 +38,12 @@ class GroupCoordinator {
 public:
     GroupCoordinator(TopicManager& topics, OffsetStore& offsets) : topics_(topics), offsets_(offsets) {}
 
+    // Call once at startup, before anybody can append. A log can come back
+    // shorter than it was (see FsyncMode), and new messages then get offsets
+    // that a group believes it has finished. Moves such groups back to the end
+    // of the log, so that they do not skip those messages.
+    void rewind_to_log_ends();
+
     // Takes every partition p with p % member_count == member_index, or none
     // of them: throws kPartitionOwned if another connection has one. Replaces
     // what this connection held before for the same group and topic.

@@ -90,6 +90,7 @@ struct Broker::Impl {
             std::fprintf(stderr, "recovered group progress: cut off %llu bytes of an unfinished write\n",
                          static_cast<unsigned long long>(offsets.truncated_bytes()));
         }
+        groups.rewind_to_log_ends();
         background = std::thread([this] { run_background(); });
     }
 

@@ -24,6 +24,26 @@ uint32_t backoff_ms(uint32_t base_ms, uint32_t attempts) {
 
 }  // namespace
 
+void GroupCoordinator::rewind_to_log_ends() {
+    bool changed = false;
+    for (const auto& [key, progress] : offsets_.all()) {
+        const auto topic = topics_.find(key.topic);
+        if (!topic || key.partition >= topic->partitions.size()) continue;
+        const uint64_t end = topic->partitions[key.partition]->end_offset();
+        // At exactly the end the position is right, but failures counted there
+        // belong to a message that is gone.
+        if (progress.offset < end || (progress.offset == end && progress.attempts == 0)) continue;
+        offsets_.put(key, {end, 0});
+        changed = true;
+        std::fprintf(stderr, "group %s: moved back from %llu to %llu in %s/%u, where the log now ends\n",
+                     key.group.c_str(), static_cast<unsigned long long>(progress.offset),
+                     static_cast<unsigned long long>(end), key.topic.c_str(), key.partition);
+    }
+    // Not left to the background: if a second power cut brought the old
+    // position back once the log has grown past it, nothing would notice.
+    if (changed) offsets_.flush();
+}
+
 protocol::JoinGroupResponse GroupCoordinator::join(uint64_t connection, const protocol::JoinGroupRequest& request) {
     if (!is_valid_name(request.group)) {
         throw Error(ErrorCode::kInvalidArgument,

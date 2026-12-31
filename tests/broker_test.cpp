@@ -320,6 +320,32 @@ TEST_F(BrokerTest, EverythingIsThereAfterARestart) {
     EXPECT_EQ(produce("orders", 1, {make_record("c")}), 2u);
 }
 
+// A power cut takes the last messages, which the group had already finished.
+// New messages then get the same offsets, before the group is back. They must
+// not be mistaken for the old ones and skipped.
+TEST_F(BrokerTest, NewMessagesAreNotSkippedAfterTheLogLostItsEnd) {
+    create("orders");
+    std::vector<Record> old;
+    for (int i = 0; i < 10; ++i) old.push_back(make_record("old"));
+    produce("orders", 0, old);
+    call(JoinGroupRequest{"g", "orders", 0, 1});
+    call(CommitRequest{"g", "orders", 0, 10});
+    broker_.reset();
+    const fs::path log = dir_.path() / "data" / "topics" / "orders" / "0" / (Segment::file_stem(0) + ".log");
+    fs::resize_file(log, fs::file_size(log) / 10 * 7);
+
+    start(options_for(dir_.path() / "data"));
+    std::vector<Record> fresh;
+    for (int i = 0; i < 8; ++i) fresh.push_back(make_record("new-" + std::to_string(i)));
+    EXPECT_EQ(produce("orders", 0, fresh), 7u);
+
+    const uint64_t from = call(JoinGroupRequest{"g", "orders", 0, 1}).assignments.at(0).offset;
+    EXPECT_EQ(from, 7u);
+    const auto records = decode_records(call(fetch_from("orders", {{0, from}})).partitions[0].records);
+    ASSERT_EQ(records.size(), 8u);
+    for (size_t i = 0; i < 8; ++i) EXPECT_EQ(records[i].value, "new-" + std::to_string(i));
+}
+
 TEST_F(BrokerTest, OneBrokerPerDataFolder) {
     try {
         const Broker second(options_for(dir_.path() / "data"));

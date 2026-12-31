@@ -343,6 +343,31 @@ TEST_F(GroupTest, StartsAtTheEndIfTheLogIsShorterThanTheCommit) {
     EXPECT_EQ(join_full(1).assignments.at(0).offset, 5u);
 }
 
+TEST_F(GroupTest, RewindTouchesOnlyWhatPointsPastTheEnd) {
+    topics_->create("orders", {4, 9, 10});
+    for (uint32_t p = 0; p < 4; ++p) fill("orders", p, 10);
+    join(1);
+    nack(1, 9, "x", 0);  // on a message that will be lost
+    nack(1, 3, "x", 1);  // on one that will survive
+    nack(1, 5, "x", 2);  // on the first one that will be lost
+    commit(1, 10, 3);    // at the end of a log that stays whole
+    offsets_->put({"g", "unknown-topic", 0}, {77, 1});
+    offsets_->put({"g", "orders", 99}, {77, 1});  // no such partition
+    close();
+    for (const uint32_t p : {0u, 1u, 2u}) cut_log(p, 10, 5);
+    open();
+    groups_->rewind_to_log_ends();
+    restart();  // it was saved, too
+
+    using Progress = OffsetStore::Progress;
+    EXPECT_EQ(offsets_->get({"g", "orders", 0}), (Progress{5, 0}));
+    EXPECT_EQ(offsets_->get({"g", "orders", 1}), (Progress{3, 1}));
+    EXPECT_EQ(offsets_->get({"g", "orders", 2}), (Progress{5, 0}));
+    EXPECT_EQ(offsets_->get({"g", "orders", 3}), (Progress{10, 0}));
+    EXPECT_EQ(offsets_->get({"g", "unknown-topic", 0}), (Progress{77, 1}));
+    EXPECT_EQ(offsets_->get({"g", "orders", 99}), (Progress{77, 1}));
+}
+
 TEST_F(GroupTest, DescribeShowsPartitionsNobodyTouched) {
     topics_->create("orders", {2, 5, 10});
     fill("orders", 1, 3);
