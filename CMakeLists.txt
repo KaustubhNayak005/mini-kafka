@@ -56,7 +56,8 @@ add_executable(minikafka-server src/server/main.cpp)
 target_link_libraries(minikafka-server PRIVATE mk_broker)
 
 add_library(mk_client STATIC
-  client/client.cpp)
+  client/client.cpp
+  client/producer.cpp)
 target_link_libraries(mk_client PUBLIC mk_protocol)
 
 if(MK_BUILD_TESTS)
