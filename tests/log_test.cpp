@@ -284,3 +284,26 @@ TEST(LogRecovery, PlausibleButWrongIndexOnlyCostsTime) {
         EXPECT_EQ(log.read_one(offset).value, "value-" + std::to_string(offset));
     }
 }
+
+TEST(LogRecovery, ManyRestartsWithRandomCuts) {
+    const TempDir dir;
+    std::mt19937 random(2024);
+    int count = 0;
+    for (int round = 0; round < 60; ++round) {
+        {
+            Log log(dir.path(), small_segments());
+            ASSERT_EQ(log.end_offset(), static_cast<uint64_t>(count)) << "round " << round;
+            const int more = static_cast<int>(random() % 12);
+            append_values(log, count, count + more);
+            count += more;
+        }
+        const fs::path last = files_with(dir.path(), ".log").back();
+        const uint64_t size = fs::file_size(last);
+        if (size > 0 && random() % 2 == 0) {
+            fs::resize_file(last, size - random() % std::min<uint64_t>(size, 50) - 1);
+            count = static_cast<int>(Log(dir.path(), small_segments()).end_offset());
+        }
+        expect_values(Log(dir.path(), small_segments()), 0, count);
+    }
+    EXPECT_GT(count, 50);
+}
