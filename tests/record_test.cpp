@@ -68,3 +68,45 @@ TEST(Record, EverySingleBitFlipIsNoticed) {
         EXPECT_NE(check_record(bad).status, RecordStatus::kOk) << "bit " << bit;
     }
 }
+
+TEST(Record, ImpossibleLengthsAreCorruptNotHugeAllocations) {
+    for (const uint32_t length : {0u, 1u, kMinRecordBody - 1, kMaxRecordBody + 1, 0xFFFFFFFFu}) {
+        std::string bytes(64, '\0');
+        store_le(bytes.data(), length);
+        EXPECT_EQ(check_record(bytes).status, RecordStatus::kCorrupt) << length;
+    }
+}
+
+TEST(Record, AFileOfZerosIsNotARecord) {
+    EXPECT_EQ(check_record(std::string(4096, '\0')).status, RecordStatus::kCorrupt);
+}
+
+TEST(Record, ValidChecksumOverNonsenseIsRefusedByTheDecoder) {
+    // A key size that points far outside the record, with a matching checksum.
+    std::string bytes = encoded(sample());
+    store_le(bytes.data() + kRecordPrefix + 16, uint32_t{0xFFFFFF});
+    const uint32_t crc = crc32c(std::string_view(bytes).substr(kRecordPrefix), crc32c(bytes.substr(0, 4)));
+    store_le(bytes.data() + 4, crc);
+    ASSERT_EQ(check_record(bytes).status, RecordStatus::kOk);
+    EXPECT_EQ(error_of([&] { decode_record(bytes); }), ErrorCode::kMalformedRequest);
+}
+
+TEST(Record, DecodeManyDropsAPartialTailButNotDamage) {
+    std::string bytes;
+    for (int i = 0; i < 3; ++i) encode_record(bytes, sample());
+    EXPECT_EQ(decode_records(bytes).size(), 3u);
+    EXPECT_EQ(decode_records(std::string_view(bytes).substr(0, bytes.size() - 1)).size(), 2u);
+    EXPECT_TRUE(decode_records("").empty());
+
+    bytes[bytes.size() - 1] ^= 1;
+    EXPECT_EQ(error_of([&] { decode_records(bytes); }), ErrorCode::kCorruptData);
+}
+
+TEST(Record, RandomBytesNeverCrash) {
+    std::mt19937 random(99);
+    for (int round = 0; round < 20'000; ++round) {
+        std::string noise(random() % 200, '\0');
+        for (char& c : noise) c = static_cast<char>(random());
+        EXPECT_NE(check_record(noise).status, RecordStatus::kOk);
+    }
+}
