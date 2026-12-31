@@ -1,0 +1,97 @@
+<!DOCTYPE html><html data-mode="light"><head><meta charset="utf-8"><title>Mini Kafka: the life of a message</title><meta name="viewport" content="width=device-width">
+<style>:root{--text-primary:#191919;--text-secondary:#666;--border:#ddd;--border-strong:#bbb;--border-stronger:#999;--bg-danger:#FCEBEB;--text-danger:#A32D2D;--text-success:#3B6D11;--surface-2:#fff;--font-sans:Segoe UI,sans-serif;--font-mono:Consolas,monospace;--radius:8px}
+[data-mode=dark]{--text-primary:#eee;--text-secondary:#aaa;--border:#444;--border-strong:#666;--border-stronger:#888;--bg-danger:#501313;--text-danger:#F09595;--text-success:#97C459;--surface-2:#1f1f1f}
+button{font:inherit;font-size:15px;padding:8px 16px;border:1px solid var(--border-strong);border-radius:8px;background:transparent;color:inherit;cursor:pointer}button:hover{border-color:var(--text-primary)}body{max-width:1000px;margin:24px auto;padding:0 20px;background:var(--surface-2);color:var(--text-primary);font-family:var(--font-sans)}.sr-only{position:absolute;clip:rect(0 0 0 0);width:1px;height:1px;overflow:hidden}</style></head><body>
+<style>
+#anim{--lf:#FAEEDA;--ls:#854F0B;--lt:#633806;--mf:#EEEDFE;--ms:#534AB7;--mt:#3C3489;--kf:#E1F5EE;--ks:#0F6E56;--kt:#085041;display:block}
+[data-mode="dark"] #anim{--lf:#633806;--ls:#EF9F27;--lt:#FAC775;--mf:#3C3489;--ms:#AFA9EC;--mt:#CECBF6;--kf:#085041;--ks:#5DCAA5;--kt:#9FE1CB}
+@media (prefers-color-scheme:dark){:root:not([data-mode]) #anim{--lf:#633806;--ls:#EF9F27;--lt:#FAC775;--mf:#3C3489;--ms:#AFA9EC;--mt:#CECBF6;--kf:#085041;--ks:#5DCAA5;--kt:#9FE1CB}}
+#anim text{font-family:var(--font-sans);font-size:14px;fill:var(--text-primary);dominant-baseline:central}
+#anim .b{font-weight:500}#anim .s{font-size:12px;fill:var(--text-secondary)}#anim .n{font-size:11px;fill:var(--text-secondary)}
+#anim .m{text-anchor:middle}#anim .L{fill:var(--lt);font-family:var(--font-mono)}#anim .M{fill:var(--mt);font-family:var(--font-mono)}#anim .P{fill:var(--mt)}#anim .K{fill:var(--kt)}#anim .D{fill:var(--text-danger)}
+#anim .rl{fill:var(--lf);stroke:var(--ls)}#anim .rm{fill:var(--mf);stroke:var(--ms)}#anim .rk{fill:var(--kf);stroke:var(--ks)}#anim .rg{fill:var(--surface-2);stroke:var(--border-stronger)}#anim .rd{fill:var(--bg-danger);stroke:var(--text-danger)}
+#anim .dash{fill:none;stroke:var(--border-stronger);stroke-dasharray:4 4}#anim .safe{fill:none;stroke:var(--text-success);stroke-width:2}
+.ctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px}
+</style>
+<h2 class="sr-only">Animation of a message going from a producer, through the broker, into a file on disk, and out to two consumers, including a crash and restart.</h2>
+<svg id="anim" width="100%" viewBox="0 0 680 384" role="img"><title>The life of a message in the mini Kafka</title><desc>Messages move from the producer to the broker, gain a length, and join the end of the file. Two consumers then read copies at different speeds. The steps are described in the text below the drawing.</desc></svg>
+<div class="ctl"><button id="bk"><i class="ti ti-arrow-left" aria-hidden="true"></i> Back</button><button id="pl"><i id="pi" class="ti ti-player-play" aria-hidden="true"></i> <span id="pt">Play</span></button><button id="nx">Next <i class="ti ti-arrow-right" aria-hidden="true"></i></button><label for="tm" style="font-size:13px;color:var(--text-secondary);margin-left:8px">Time</label><input id="tm" type="range" min="0" max="100" step="0.1" value="0" style="flex:1;min-width:120px"></div>
+<div style="margin-top:12px;min-height:76px"><div id="st" style="font-size:13px;color:var(--text-secondary)"></div><div id="cap" aria-live="polite" aria-atomic="true" style="font-size:16px;line-height:1.6"></div></div>
+<script>
+(function(){
+var P=25,X0=54,FY=188,TY=108,W=23,svg=document.getElementById('anim'),$=function(i){return document.getElementById(i)};
+var scenes=[[4.5,'The producer sends a message, \u201ctea\u201d, to the broker.'],
+[5,'The broker puts the length in front. A length always takes 4 boxes, so 3 becomes 3, 0, 0, 0.'],
+[4.5,'The message goes to the end of the file. Each box is one byte with its own number.'],
+[7.5,'\u201ccake\u201d and \u201cpie\u201d join the end. The older boxes never move or change.'],
+[9,'Each consumer reads from its own bookmark, A or B. A is fast and B is slow. Reading makes a copy, so nothing is deleted.'],
+[5.5,'The broker is killed. Anything only in its memory is gone, but the file is still on disk.'],
+[7,'The broker starts again and opens the same file. B carries on from its saved bookmark.']];
+var S=[0];scenes.forEach(function(s,i){S.push(S[i]+s[0])});var END=S[7];
+function el(p,tag,a,txt){var e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(var k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;p.appendChild(e);return e}
+function box(p,x,y,w,h,c){return el(p,'rect',{x:x,y:y,width:w,height:h,rx:4,class:c,'stroke-width':.75})}
+function r(t,a,b){var x=Math.min(1,Math.max(0,(t-a)/(b-a)));return x<.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2}
+function mix(a,b,p){return a+(b-a)*p}
+function at(e,x,y){e.setAttribute('transform','translate('+x.toFixed(2)+' '+y.toFixed(2)+')')}
+function op(e,o){e.setAttribute('opacity',o.toFixed(3))}
+function cell(p,x,v,len){var g=el(p,'g',{transform:'translate('+x+' 0)'});box(g,0,0,W,W,len?'rl':'rm');el(g,'text',{x:W/2,y:W/2,class:'m '+(len?'L':'M')},v);return g}
+box(svg,40,40,160,56,'rm');el(svg,'text',{x:120,y:59,class:'b m P'},'Producer');el(svg,'text',{x:120,y:78,class:'s m P'},'Sends messages');
+var bg=el(svg,'g',{}),br=box(bg,250,40,180,56,'rg'),bt=el(bg,'text',{x:340,y:59,class:'b m'},'Broker'),bs=el(bg,'text',{x:340,y:78,class:'s m'},'Running');
+box(svg,480,46,18,18,'rl');el(svg,'text',{x:506,y:55,class:'s'},'Length (4 bytes)');box(svg,480,74,18,18,'rm');el(svg,'text',{x:506,y:83,class:'s'},'Message');
+var disk=box(svg,40,156,600,96,'dash');el(svg,'text',{x:54,y:172,class:'b'},'File on disk');
+var safe=box(svg,40,156,600,96,'safe');
+var ec=el(svg,'g',{});box(ec,0,0,W,W,'dash');el(ec,'text',{x:W/2,y:36,class:'n m'},'end');
+var hot=[],n0=0,msgs=['tea','cake','pie'].map(function(s,i){var m={s:s,b:n0,n:s.length,z:s.length+4};n0+=m.z;return m});
+function times(b,k){return[b,b+.8*k,b+2.8*k]}
+msgs.forEach(function(m,i){
+  m.nums=el(svg,'g',{});for(var j=0;j<m.z;j++)el(m.nums,'text',{x:X0+P*(m.b+j)+W/2,y:FY+36,class:'n m'},m.b+j);
+  m.g=el(svg,'g',{});m.L=[0,1,2,3].map(function(k){return cell(m.g,k*P,k?0:m.n,true)});
+  m.s.split('').forEach(function(c,k){cell(m.g,(k+4)*P,c,false)});
+  var q=S[3]+(i-1)*3.6;
+  m.T=i?[q,q+.4,q+1.3,q+1.3,q+2.1,q+2.2,q+3.3]:[.3,1.2,3.4,S[1]+.8,S[1]+3,S[2]+.5,S[2]+2.8];
+});
+function mark(l){var g=el(svg,'g',{}),y=l==='A'?260:284;el(g,'line',{x1:0,y1:FY+46,x2:0,y2:y,stroke:'var(--ks)','stroke-width':1.5});el(g,'path',{d:'M-4 '+(FY+51)+'L0 '+(FY+45)+'L4 '+(FY+51),fill:'none',stroke:'var(--ks)','stroke-width':1.5});box(g,-11,y,22,19,'rk');el(g,'text',{x:0,y:y+10,class:'b m K',style:'font-size:12px'},l);return g}
+var MB=mark('B'),MA=mark('A');
+var cons={A:{x:40,cx:270},B:{x:350,cx:580}};
+['A','B'].forEach(function(l){var c=cons[l];box(svg,c.x,316,290,56,'rk');el(svg,'text',{x:c.x+16,y:335,class:'b K'},'Consumer '+l+(l==='A'?' (fast)':' (slow)'));c.t=el(svg,'text',{x:c.x+16,y:354,class:'s K'},'')});
+var q=S[4],reads=[['A',0,q+.8,q+2.8],['A',1,q+3.2,q+5.2],['B',0,q+3.6,q+6.4],['A',2,q+5.8,q+7.8],['B',1,S[6]+3,S[6]+5.4]].map(function(a){
+  var m=msgs[a[1]],o={w:a[0],m:m,a:a[2],b:a[3]};o.h=box(svg,X0+P*m.b-2,FY-2,P*m.z+2,W+4,'');o.h.setAttribute('style','fill:none;stroke:var(--ks);stroke-width:2');
+  o.g=el(svg,'g',{});m.s.split('').forEach(function(c,k){cell(o.g,k*P,c,false)});return o});
+function draw(t){
+  var filled=0;
+  msgs.forEach(function(m){var T=m.T,h=m.n*P/2,p1=r(t,T[1],T[2]),p2=r(t,T[3],T[4]),p3=r(t,T[5],T[6]),w=(T[4]-T[3])/5;
+    op(m.g,r(t,T[0],T[0]+.35));
+    at(m.g,mix(mix(mix(120-4*P-h,340-4*P-h,p1),340-(4+m.n)*P/2,p2),X0+P*m.b,p3),mix(TY,FY,p3));
+    m.L.forEach(function(c,k){op(c,r(t,T[3]+k*w,T[3]+k*w+w*1.6))});
+    op(m.nums,r(t,T[6]-.2,T[6]+.3));filled+=m.z*p3});
+  at(ec,X0+P*filled,FY);
+  var pos={A:0,B:0},got={A:[],B:[]};
+  reads.forEach(function(o){var m=o.m,c=cons[o.w],p=r(t,o.a+.3,o.b-.4);
+    op(o.g,t<o.a?0:r(t,o.a,o.a+.2)*(1-r(t,o.b-.4,o.b)));at(o.g,mix(X0+P*(m.b+4),c.cx-m.n*P/2,p),mix(FY,332,p));
+    op(o.h,r(t,o.a-.3,o.a)*(1-r(t,o.b-.5,o.b)));
+    pos[o.w]=mix(pos[o.w],m.b+m.z,r(t,o.b-.5,o.b+.2));if(t>=o.b-.3)got[o.w].push(m.s)});
+  at(MA,X0+P*pos.A+W/2,0);at(MB,X0+P*pos.B+W/2,0);
+  ['A','B'].forEach(function(l){cons[l].t.textContent=got[l].length?'Has read: '+got[l].join(', '):'Has read nothing yet'});
+  var k=S[5]+.8,dead=t>=k&&t<S[6]+1.4;
+  br.setAttribute('class',dead?'rd':'rg');bt.setAttribute('class','b m'+(dead?' D':''));bs.setAttribute('class','s m'+(dead?' D':''));
+  bs.textContent=dead?'Killed':t>=S[6]+1.4?'Running again':'Running';
+  at(bg,t>k&&t<k+.6?Math.sin((t-k)*45)*5*(1-(t-k)/.6):0,0);
+  op(safe,r(t,k+1,k+1.6)*(1-r(t,S[6]+1.4,S[6]+2.2)));
+}
+var t=0,on=false,stop=END,last=0,cur=-1,fresh=true;
+function idx(){for(var i=6;i>0;i--)if(t>=S[i])return i;return 0}
+function ui(){var i=idx();if(i!==cur){cur=i;$('st').textContent='Step '+(i+1)+' of 7';$('cap').textContent=scenes[i][1]}
+  $('tm').value=(t/END*100).toFixed(1);$('pt').textContent=on?'Pause':t>=END-.02?'Play again':'Play';$('pi').className='ti ti-player-'+(on?'pause':'play');draw(t)}
+function tick(now){if(!on)return;var d=Math.min(.1,(now-last)/1000);last=now;t+=Math.max(0,d);if(t>=stop){t=stop-.01;on=false}ui();if(on)requestAnimationFrame(tick)}
+function go(to){fresh=false;stop=to;if(!on){on=true;last=performance.now();requestAnimationFrame(tick)}ui()}
+function scene(i){t=S[i];go(S[i+1])}
+$('pl').onclick=function(){if(on){on=false;ui();return}if(fresh||t>=END-.02)t=0;go(END)};
+$('nx').onclick=function(){var i=idx();if(i<6)scene(i+1);else{on=false;t=END-.01;ui()}};
+$('bk').onclick=function(){scene(Math.max(0,idx()-1))};
+$('tm').oninput=function(){fresh=false;on=false;t=Math.min(END-.01,this.value/100*END);ui()};
+var calm=document.documentElement.hasAttribute('data-reduce-motion')||matchMedia('(prefers-reduced-motion: reduce)').matches;
+if(calm)t=S[5]-.01;ui();
+if(!calm&&'IntersectionObserver'in window){var io=new IntersectionObserver(function(e){if(e[0].isIntersecting){io.disconnect();if(fresh)go(END)}},{threshold:.5});io.observe(svg)}
+})();
+</script>
+</body></html>
