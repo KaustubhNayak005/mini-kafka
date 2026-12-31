@@ -123,3 +123,32 @@ Consumers only see records up to the *readable end*. With `always`, that is the 
 ### Retention
 
 By size (`--retention-bytes`) or by age (`--retention-ms`), whole segments are deleted, oldest first. The active segment is never deleted. A consumer that is reading a deleted file finishes undisturbed, because the open file stays valid until the last reader lets go. A consumer that falls behind retention continues with the oldest message left, and the client counts what it skipped.
+
+## Network
+
+One thread watches every connection with `epoll` and never waits for anything else. File work goes to a small pool of worker threads. Finished replies come back through a queue, and an `eventfd` wakes the network thread.
+
+```mermaid
+sequenceDiagram
+    participant S as Socket
+    participant N as Network thread
+    participant W as Worker
+    S->>N: readable
+    N->>N: collect bytes until a frame is complete
+    N->>W: frame
+    W->>W: read or write files
+    W->>N: reply (queue + eventfd)
+    N->>S: header, then sendfile()
+```
+
+**Why not one thread per connection?** It is simpler, but thousands of mostly idle consumers would mean thousands of threads. **Why not epoll alone?** An fsync takes milliseconds, and every other connection would have to wait for it.
+
+- **Order.** A connection has one request in progress at a time, so its answers come in order and handlers need no locks per connection.
+- **Backpressure.** While a request is in progress, only a little of the next one is read. The kernel's buffers then fill up, and TCP slows the sender down. A client that does not read its answers holds up only itself.
+- **Limits.** Frame size and number of connections are capped. A frame that claims to be larger ends the connection before memory is reserved for it.
+
+### Long polling without lost wake-ups
+
+A consumer that has read everything would otherwise have to ask again and again. Instead it says how long it is willing to wait. If there is nothing to read, the handler returns a condition ("is there anything after offset 57?") and the network thread parks the request.
+
+The dangerous moment is between "I looked and found nothing" and "I am now waiting". A message that arrives in between would wake nobody. So the network thread checks the condition once more **after** the request is parked. A message that came earlier is seen by that check, and one that comes later triggers a wake-up.
