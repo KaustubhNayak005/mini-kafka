@@ -200,3 +200,18 @@ TEST_F(ServerTest, LargeFramesBothWays) {
     EXPECT_EQ(peer.ask(big), "echo:" + big);
     EXPECT_EQ(peer.ask("small"), "echo:small");
 }
+
+TEST_F(ServerTest, SendsPartsOfFiles) {
+    Peer peer(start().port());
+    const std::string expected = "[" + contents_ + "|" + contents_.substr(10, 4) + "]";
+    for (int i = 0; i < 20; ++i) ASSERT_EQ(peer.ask("file"), expected);
+}
+
+TEST_F(ServerTest, SlowReaderGetsEverythingAndDoesNotBlockOthers) {
+    Server& server = start();
+    Peer slow(server.port());
+    for (int i = 0; i < 40; ++i) slow.send(frame_of("file"));  // 12 MB of answers nobody reads yet
+    Peer other(server.port());
+    EXPECT_EQ(other.ask("hello"), "echo:hello");
+    for (int i = 0; i < 40; ++i) ASSERT_EQ(slow.receive().size(), contents_.size() + 7);
+}
