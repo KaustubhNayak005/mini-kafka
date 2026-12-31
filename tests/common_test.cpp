@@ -79,3 +79,34 @@ TEST(Bytes, TextFieldTooLongIsRefused) {
     EXPECT_NO_THROW(w.str(std::string(65535, 'x')));
     EXPECT_EQ(error_of([&] { w.str(std::string(65536, 'x')); }), ErrorCode::kInvalidArgument);
 }
+
+TEST(File, AtomicWriteReplacesTheWholeFile) {
+    const TempDir dir;
+    const auto path = dir.path() / "state";
+    write_file_atomically(path, "a longer first version");
+    write_file_atomically(path, "second");
+    EXPECT_EQ(read_file(path), "second");
+    EXPECT_FALSE(std::filesystem::exists(dir.path() / "state.tmp"));
+}
+
+TEST(File, UniqueFdMovesOwnership) {
+    const TempDir dir;
+    UniqueFd a = open_file(dir.path() / "f", O_RDWR | O_CREAT);
+    const int number = a.get();
+    UniqueFd b = std::move(a);
+    EXPECT_FALSE(a.valid());  // NOLINT(bugprone-use-after-move): that is the point
+    EXPECT_EQ(b.get(), number);
+    b.reset();
+    EXPECT_EQ(::fcntl(number, F_GETFD), -1);
+}
+
+TEST(File, MissingFileGivesAUsefulError) {
+    try {
+        open_file("/no/such/dir/file", O_RDONLY);
+        FAIL() << "expected an error";
+    } catch (const Error& e) {
+        EXPECT_EQ(e.code(), ErrorCode::kStorage);
+        EXPECT_THAT(e.what(), testing::HasSubstr("/no/such/dir/file"));
+        EXPECT_THAT(e.what(), testing::HasSubstr("No such file"));
+    }
+}
