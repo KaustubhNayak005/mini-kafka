@@ -170,3 +170,60 @@ TEST_F(BrokerTest, ImpossibleMessageLimitIsRefused) {
     options.max_message_bytes = 0;
     EXPECT_EQ(error_of([&] { Broker broker(options); }), ErrorCode::kInvalidArgument);
 }
+
+TEST_F(BrokerTest, FetchReportsTroubleOfOnePartitionOnly) {
+    create("orders", {2, 5, 10});
+    produce("orders", 0, {make_record("ok")});
+    const auto parts = call(fetch_from("orders", {{0, 0}, {1, 99}})).partitions;
+    EXPECT_EQ(parts[0].error, ErrorCode::kNone);
+    EXPECT_EQ(decode_records(parts[0].records).size(), 1u);
+    EXPECT_EQ(parts[1].error, ErrorCode::kOffsetOutOfRange);
+    EXPECT_EQ(parts[1].end_offset, 0u);  // tells the client where it could continue
+    EXPECT_EQ(error_of([&] { call(fetch_from("orders", {{2, 0}})); }), ErrorCode::kInvalidArgument);
+    EXPECT_EQ(error_of([&] { call(fetch_from("orders", {})); }), ErrorCode::kInvalidArgument);
+}
+
+TEST_F(BrokerTest, FetchKeepsToItsLimitsButAlwaysMakesProgress) {
+    create("orders", {4, 5, 10});
+    for (uint32_t p = 0; p < 4; ++p) {
+        std::vector<Record> batch;
+        for (int i = 0; i < 20; ++i) batch.push_back(make_record(std::string(500'000, 'x')));
+        produce("orders", p, std::move(batch));
+    }
+    const auto tiny = call(fetch_from("orders", {{0, 0}, {1, 3}}, 0)).partitions;
+    EXPECT_EQ(decode_records(tiny[0].records).size(), 1u);
+    EXPECT_EQ(decode_records(tiny[1].records).at(0).offset, 3u);
+
+    const auto huge = call(fetch_from("orders", {{0, 0}, {1, 0}, {2, 0}, {3, 0}}, 0xFFFFFFFF)).partitions;
+    uint64_t total = 0;
+    for (const auto& part : huge) {
+        EXPECT_LE(part.records.size(), 8u * 1024 * 1024);
+        EXPECT_EQ(part.end_offset, 20u);
+        EXPECT_EQ(part.error, ErrorCode::kNone);
+        total += part.records.size();
+    }
+    EXPECT_LE(total, 17u * 1024 * 1024);
+    EXPECT_GT(decode_records(huge[0].records).size(), 10u);
+}
+
+TEST_F(BrokerTest, FetchWaitsOnlyWhenThereIsNothingToSay) {
+    create("orders", {2, 5, 10});
+    FetchRequest request = fetch_from("orders", {{0, 0}, {1, 0}});
+    EXPECT_FALSE(raw(request, true).wait.has_value());  // max_wait_ms is 0
+    request.max_wait_ms = 100;
+    EXPECT_FALSE(raw(request, false).wait.has_value());
+
+    const net::Reply waiting = raw(request, true);
+    ASSERT_TRUE(waiting.wait.has_value());
+    EXPECT_EQ(waiting.wait->limit, 100ms);
+    EXPECT_FALSE(waiting.wait->ready());
+    produce("orders", 1, {make_record("here")});
+    EXPECT_TRUE(waiting.wait->ready());
+    EXPECT_FALSE(raw(request, true).wait.has_value());
+
+    request.positions = {{0, 5}};  // out of range: say so at once
+    EXPECT_FALSE(raw(request, true).wait.has_value());
+    request.positions = {{0, 0}};
+    request.max_wait_ms = 0xFFFFFFFF;
+    EXPECT_EQ(raw(request, true).wait->limit, 60'000ms);
+}
