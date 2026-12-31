@@ -1,0 +1,169 @@
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <set>
+
+#include "client/consumer.h"
+#include "client/producer.h"
+#include "test_broker.h"
+
+using namespace mk;
+using namespace mk::client;
+using namespace mk::test;
+using namespace std::chrono_literals;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Values = std::vector<std::string>;
+
+// Broker, producer and consumers together, over real connections.
+class EndToEnd : public testing::Test {
+protected:
+    EndToEnd() { start_broker(); }
+
+    void start_broker(uint16_t port = 0) {
+        BrokerOptions options = TestBroker::options_for(dir_.path());
+        options.log = log_;
+        options.retention_interval = 10ms;
+        broker_ = std::make_unique<TestBroker>(options, port);
+    }
+
+    void create_topic(const std::string& name, uint32_t partitions = 1, uint32_t max_attempts = 5,
+                      uint32_t retry_backoff_ms = 1) {
+        broker_->client().create_topic(name, {partitions, max_attempts, retry_backoff_ms});
+    }
+
+    void produce(const std::string& topic, uint32_t partition, const Values& values) {
+        std::vector<Record> records;
+        for (const std::string& value : values) records.push_back(make_record(value));
+        broker_->client().produce(topic, partition, std::move(records));
+    }
+
+    ConsumerOptions group(const std::string& topic, uint32_t index = 0, uint32_t count = 1) const {
+        ConsumerOptions options;
+        options.client = broker_->client_options();
+        options.group = "group";
+        options.topic = topic;
+        options.member_index = index;
+        options.member_count = count;
+        options.max_wait = 100ms;
+        return options;
+    }
+
+    // Polls until `count` messages have come or it takes suspiciously long.
+    static std::vector<Message> take(Consumer& consumer, size_t count) {
+        std::vector<Message> all;
+        const auto deadline = Clock::now() + 20s;
+        while (all.size() < count && Clock::now() < deadline) {
+            for (Message& message : consumer.poll()) all.push_back(std::move(message));
+        }
+        return all;
+    }
+
+    static Values values_of(const std::vector<Message>& messages) {
+        Values values;
+        for (const Message& message : messages) values.push_back(message.record.value);
+        return values;
+    }
+
+    static Values numbers(int from, int to) {
+        Values values;
+        for (int i = from; i < to; ++i) values.push_back(std::to_string(i));
+        return values;
+    }
+
+    static std::string header(const Record& record, const std::string& name) {
+        for (const Header& h : record.headers) {
+            if (h.name == name) return h.value;
+        }
+        return "<missing>";
+    }
+
+    TempDir dir_;
+    LogOptions log_ = [] {
+        LogOptions options;
+        options.fsync = FsyncMode::kNever;
+        return options;
+    }();
+    std::unique_ptr<TestBroker> broker_;
+};
+
+}  // namespace
+
+TEST_F(EndToEnd, DeliversEverythingInOrder) {
+    create_topic("t", 3);
+    ProducerOptions options;
+    options.client = broker_->client_options();
+    options.batch_records = 50;
+    Producer producer("t", options);
+    for (int i = 0; i < 3000; ++i) producer.send(std::to_string(i));
+    producer.flush();
+
+    Consumer consumer(group("t"));
+    const std::vector<Message> all = take(consumer, 3000);
+    ASSERT_EQ(all.size(), 3000u);
+    EXPECT_THAT(consumer.partitions(), testing::ElementsAre(0, 1, 2));
+    std::map<uint32_t, int> last;
+    for (const Message& m : all) {
+        // Spread one by one over three partitions, so each has every third.
+        const int value = std::stoi(m.record.value);
+        const auto it = last.emplace(m.partition, value - 3).first;
+        EXPECT_EQ(value, it->second + 3);
+        it->second = value;
+    }
+    EXPECT_TRUE(consumer.poll().empty());
+}
+
+TEST_F(EndToEnd, ContinuesFromTheCommitAfterConsumerAndBrokerRestart) {
+    create_topic("t");
+    produce("t", 0, numbers(0, 10));
+    {
+        Consumer consumer(group("t"));
+        const std::vector<Message> all = take(consumer, 10);
+        ASSERT_EQ(all.size(), 10u);
+        consumer.commit(all[3]);
+    }
+    {
+        // The rest was read but never committed, so it comes again.
+        Consumer consumer(group("t"));
+        EXPECT_EQ(values_of(take(consumer, 6)), numbers(4, 10));
+    }
+    broker_.reset();
+    start_broker();
+    Consumer consumer(group("t"));
+    const std::vector<Message> all = take(consumer, 6);
+    EXPECT_EQ(values_of(all), numbers(4, 10));
+    consumer.commit(all.back());
+    produce("t", 0, {"new"});
+    EXPECT_EQ(values_of(take(consumer, 1)), Values{"new"});
+}
+
+TEST_F(EndToEnd, GroupsDoNotAffectEachOther) {
+    create_topic("t");
+    produce("t", 0, numbers(0, 5));
+    ConsumerOptions other = group("t");
+    other.group = "other";
+    Consumer a(group("t"));
+    Consumer b(other);
+    a.commit(take(a, 5).back());
+    EXPECT_EQ(values_of(take(b, 5)), numbers(0, 5));
+}
+
+TEST_F(EndToEnd, TwoMembersShareThePartitions) {
+    create_topic("t", 5);
+    for (uint32_t p = 0; p < 5; ++p)
+        produce("t", p, numbers(static_cast<int>(p) * 100, static_cast<int>(p) * 100 + 20));
+    Consumer even(group("t", 0, 2));
+    Consumer odd(group("t", 1, 2));
+    const std::vector<Message> from_even = take(even, 60);
+    const std::vector<Message> from_odd = take(odd, 40);
+    EXPECT_THAT(even.partitions(), testing::ElementsAre(0, 2, 4));
+    EXPECT_THAT(odd.partitions(), testing::ElementsAre(1, 3));
+    std::set<std::string> distinct;
+    for (const auto* part : {&from_even, &from_odd}) {
+        for (const Message& m : *part) EXPECT_TRUE(distinct.insert(m.record.value).second) << m.record.value;
+    }
+    EXPECT_EQ(distinct.size(), 100u);
+}
