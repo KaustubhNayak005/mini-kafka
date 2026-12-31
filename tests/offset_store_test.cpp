@@ -120,3 +120,102 @@ TEST(OffsetStore, AFileOfSomethingElseIsAClearError) {
     EXPECT_EQ(error_of([&] { OffsetStore(dir.path() / "o"); }), ErrorCode::kCorruptData);
     EXPECT_EQ(read_file(dir.path() / "o"), bytes);  // left alone
 }
+
+TEST(OffsetStore, ShrinksWhenMostlyOutOfDate) {
+    const TempDir dir;
+    const fs::path file = dir.path() / "offsets.log";
+    {
+        OffsetStore store(file, 10'000);
+        for (uint64_t i = 0; i < 2000; ++i) {
+            store.put({"g", "t", static_cast<uint32_t>(i % 7)}, {i, static_cast<uint32_t>(i % 3)});
+            ASSERT_LT(store.file_bytes(), 10'200u);
+            ASSERT_EQ(store.file_bytes(), fs::file_size(file));
+        }
+        store.flush();
+    }
+    EXPECT_FALSE(fs::exists(dir.path() / "offsets.log.tmp"));
+    const OffsetStore store(file, 10'000);
+    EXPECT_EQ(store.truncated_bytes(), 0u);
+    for (uint64_t i = 1993; i < 2000; ++i) {
+        EXPECT_EQ(store.get({"g", "t", static_cast<uint32_t>(i % 7)}), (Progress{i, static_cast<uint32_t>(i % 3)}));
+    }
+}
+
+TEST(OffsetStore, DoesNotShrinkWhenEverythingIsCurrent) {
+    const TempDir dir;
+    OffsetStore store(dir.path() / "offsets.log", 1000);
+    store.put({"g", "t", 0}, {0, 0});
+    const uint64_t record = store.file_bytes();
+    for (uint32_t p = 1; p < 200; ++p) store.put({"g", "t", p}, {p, 0});
+    for (uint32_t p = 0; p < 200; ++p) EXPECT_EQ(store.get({"g", "t", p}), (Progress{p, 0}));
+    EXPECT_EQ(store.file_bytes(), 200 * record);
+}
+
+TEST(OffsetStore, ShrinkingThatFailsDoesNotFailTheCommit) {
+    const TempDir dir;
+    const fs::path file = dir.path() / "offsets.log";
+    OffsetStore store(file, 1000);
+    fs::create_directories(dir.path() / "offsets.log.tmp" / "in the way");
+    for (uint64_t i = 0; i < 100; ++i) ASSERT_NO_THROW(store.put({"g", "t", 0}, {i, 0}));
+    EXPECT_EQ(OffsetStore(file).get({"g", "t", 0}), (Progress{99, 0}));
+
+    fs::remove_all(dir.path() / "offsets.log.tmp");
+    const uint64_t record = store.file_bytes() / 100;
+    for (uint64_t i = 100; i < 400; ++i) store.put({"g", "t", 0}, {i, 0});
+    EXPECT_LT(store.file_bytes(), 200 * record);  // it did shrink in the end
+    EXPECT_EQ(OffsetStore(file).get({"g", "t", 0}), (Progress{399, 0}));
+}
+
+// As in log_test: a limit on the file size stands in for a full disk.
+TEST(OffsetStore, FailedWriteIsUndone) {
+    const TempDir dir;
+    const fs::path file = dir.path() / "offsets.log";
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::signal(SIGXFSZ, SIG_IGN);
+        OffsetStore store(file);
+        store.put({"g", "t", 0}, {1, 0});
+        const uint64_t record = store.file_bytes();
+        const rlimit limit{record * 2 + record / 2, RLIM_INFINITY};  // room for one and a half more
+        if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) ::_exit(10);
+        store.put({"g", "t", 0}, {2, 0});
+        if (error_of([&] { store.put({"g", "t", 0}, {3, 0}); }) != ErrorCode::kStorage) ::_exit(11);
+        if (store.get({"g", "t", 0}) != Progress{2, 0}) ::_exit(12);
+        if (store.file_bytes() != 2 * record || fs::file_size(file) != 2 * record) ::_exit(13);
+        ::_exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+    const OffsetStore store(file);
+    EXPECT_EQ(store.truncated_bytes(), 0u);
+    EXPECT_EQ(store.get({"g", "t", 0}), (Progress{2, 0}));
+}
+
+TEST(OffsetStore, ManyThreadsWithFlushAndShrinking) {
+    const TempDir dir;
+    const fs::path file = dir.path() / "offsets.log";
+    {
+        OffsetStore store(file, 5000);
+        std::atomic<bool> done{false};
+        std::thread flusher([&] {
+            while (!done) store.flush();
+        });
+        std::vector<std::thread> writers;
+        for (uint32_t w = 0; w < 4; ++w) {
+            writers.emplace_back([&, w] {
+                for (uint64_t i = 1; i <= 500; ++i) {
+                    store.put({"g", "t", w}, {i, 0});
+                    EXPECT_EQ(store.get({"g", "t", w}), (Progress{i, 0}));
+                }
+            });
+        }
+        for (std::thread& writer : writers) writer.join();
+        done = true;
+        flusher.join();
+    }
+    const OffsetStore store(file);
+    EXPECT_EQ(store.truncated_bytes(), 0u);
+    for (uint32_t w = 0; w < 4; ++w) EXPECT_EQ(store.get({"g", "t", w}), (Progress{500, 0}));
+}
