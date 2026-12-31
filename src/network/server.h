@@ -59,6 +59,10 @@ struct ServerOptions {
     // For large requests of all clients together. If it is not enough, the
     // client with the largest unfinished request is cut off.
     size_t max_buffer_bytes = 512 * 1024 * 1024;
+    // How long a client may stand still in the middle of sending a request or
+    // of taking an answer. Such a client holds on to memory and to files that
+    // may be waiting to be deleted. An idle one may stay as long as it likes.
+    std::chrono::milliseconds stall_limit{60'000};
 };
 
 // One thread watches every connection with epoll and never blocks. It hands
@@ -98,6 +102,7 @@ private:
         uint64_t output_sent = 0;     // bytes of it already gone
         std::function<bool()> ready;  // set while waiting
         Clock::time_point deadline;
+        Clock::time_point last_progress;
         uint32_t armed = 0;  // what epoll is watching for
         bool busy = false;   // a worker has `frame`
         bool peer_done = false;
@@ -106,6 +111,7 @@ private:
 
         size_t unread() const { return input.size() - input_used; }
         bool sending() const { return output_index < output.size(); }
+        bool half_way() const { return !busy && !ready && (sending() || unread() > 0); }
         void drop_input();
     };
 
@@ -123,6 +129,7 @@ private:
     void collect_finished();
     void send_output(Connection& c);
     void check_waiting();
+    void check_stalled();
     void after_step(Connection& c);
     void count_buffers(Connection& c);
     bool cut_off_largest();
@@ -146,6 +153,8 @@ private:
     std::vector<uint64_t> dead_;
     std::optional<Clock::time_point> accept_again_;
     Clock::time_point next_deadline_ = Clock::time_point::max();
+    Clock::time_point next_stall_check_ = Clock::time_point::max();
+    Clock::time_point now_;  // when this round of the loop started
     uint64_t next_id_ = 16;  // smaller numbers mark the listener and the wake-up
     std::vector<char> scratch_;
 

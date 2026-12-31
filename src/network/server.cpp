@@ -132,6 +132,7 @@ void Server::run() {
     while (!stopping_) {
         const int count = ::epoll_wait(epoll_.get(), events.data(), static_cast<int>(events.size()), timeout_ms());
         if (count < 0 && errno != EINTR) throw_errno("epoll_wait");
+        now_ = Clock::now();
 
         for (int i = 0; i < count; ++i) {
             const uint64_t tag = events[static_cast<size_t>(i)].data.u64;
@@ -146,6 +147,7 @@ void Server::run() {
         }
         collect_finished();
         check_waiting();
+        check_stalled();
         sweep();
 
         if (accept_again_ && Clock::now() >= *accept_again_) {
@@ -163,7 +165,7 @@ void Server::run() {
 }
 
 int Server::timeout_ms() const {
-    Clock::time_point next = next_deadline_;
+    Clock::time_point next = std::min(next_deadline_, next_stall_check_);
     if (accept_again_) next = std::min(next, *accept_again_);
     if (next == Clock::time_point::max()) return -1;
     const auto left = std::chrono::ceil<std::chrono::milliseconds>(next - Clock::now()).count();
@@ -216,6 +218,7 @@ void Server::after_step(Connection& c) {
     count_buffers(c);
     while (large_buffer_bytes_ > options_.max_buffer_bytes && cut_off_largest()) {}
     if (!c.dead) update_interest(c);
+    if (c.half_way()) next_stall_check_ = std::min(next_stall_check_, now_ + options_.stall_limit / 4);
 }
 
 void Server::count_buffers(Connection& c) {
@@ -258,6 +261,7 @@ void Server::receive(Connection& c) {
         if (got > 0) {
             c.input.append(scratch_.data(), static_cast<size_t>(got));
             received += static_cast<size_t>(got);
+            c.last_progress = now_;
         } else if (got == 0) {
             c.peer_done = true;
             // Nobody is left to read the answer to a waiting request.
@@ -360,6 +364,7 @@ void Server::collect_finished() {
             c.output = std::move(f.reply.chunks);
             c.output_index = 0;
             c.output_sent = 0;
+            c.last_progress = now_;
             c.close_after_send = f.reply.close;
             send_output(c);
             if (!c.dead && !stopping_) start_next(c);
@@ -394,6 +399,19 @@ void Server::check_waiting() {
     }
 }
 
+void Server::check_stalled() {
+    if (now_ < next_stall_check_) return;
+    next_stall_check_ = Clock::time_point::max();
+    for (auto& [id, c] : connections_) {
+        if (c.dead || !c.half_way()) continue;
+        if (now_ - c.last_progress >= options_.stall_limit) {
+            kill(c);
+        } else {
+            next_stall_check_ = now_ + options_.stall_limit / 4;
+        }
+    }
+}
+
 void Server::send_output(Connection& c) {
     for (uint64_t moved = 0; c.sending();) {
         if (moved >= kSendTurn) return;
@@ -421,6 +439,7 @@ void Server::send_output(Connection& c) {
         }
         c.output_sent += static_cast<uint64_t>(sent);
         moved += static_cast<uint64_t>(sent);
+        c.last_progress = now_;
     }
     c.output.clear();
     c.output_index = 0;

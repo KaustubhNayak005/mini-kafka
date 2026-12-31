@@ -297,6 +297,40 @@ TEST_F(ServerTest, OneBusyClientDoesNotHoldUpTheOthers) {
     EXPECT_EQ(answers, 100);
 }
 
+TEST_F(ServerTest, ClientsThatStopHalfWayAreCutOff) {
+    ServerOptions options;
+    options.stall_limit = 200ms;
+    Server& server = start(options);
+    Peer idle(server.port());
+    EXPECT_EQ(idle.ask("one"), "echo:one");
+    Peer waiting(server.port());
+    waiting.send(frame_of("wait") + "\x05");  // the half request behind it has to wait as well
+    Peer unfinished(server.port());
+    unfinished.send(frame_of("never complete").substr(0, 7));
+    Peer not_reading(server.port());
+    not_reading.send(frame_of("download"));
+    ASSERT_TRUE(eventually([&] { return server.connection_count() == 4; }));
+
+    // Slow is fine as long as something happens.
+    Peer slow(server.port());
+    for (const char c : frame_of("slow but steady")) {
+        slow.send({&c, 1});
+        std::this_thread::sleep_for(30ms);
+    }
+    EXPECT_EQ(slow.receive(), "echo:slow but steady");
+
+    EXPECT_EQ(unfinished.receive(), "<closed>");
+    EXPECT_TRUE(eventually([&] { return handler_->gone == 2; }));
+    EXPECT_EQ(idle.ask("two"), "echo:two");
+    handler_->data_ready = true;
+    server.wake();
+    EXPECT_EQ(waiting.receive(), "echo:wait");
+
+    const double before = cpu_seconds();
+    std::this_thread::sleep_for(300ms);
+    EXPECT_LT(cpu_seconds() - before, 0.15) << "the server must not spin while it waits for them";
+}
+
 TEST_F(ServerTest, OversizedFrameIsCutOffAtOnce) {
     ServerOptions options;
     options.max_frame_bytes = 1000;
