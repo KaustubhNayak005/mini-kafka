@@ -77,6 +77,10 @@ private:
             reply.chunks.push_back({"]", {}});
             return reply;
         }
+        if (frame == "download") {  // about 6 GB
+            for (int i = 0; i < 20'000; ++i) reply.chunks.push_back({"", {file_, file_->get(), 0, 300'000}});
+            return reply;
+        }
         reply.chunks.push_back({frame_of("echo:" + std::string(frame)), {}});
         return reply;
     }
@@ -115,6 +119,15 @@ public:
     std::string ask(std::string_view body) {
         send(frame_of(body));
         return receive();
+    }
+
+    // Takes in up to `size` bytes as fast as possible without looking at them.
+    void discard(uint64_t size, const std::atomic<bool>& stop) {
+        while (size > 0 && !stop) {
+            const ssize_t got = ::recv(fd_.get(), nullptr, std::min<uint64_t>(size, 1 << 20), MSG_TRUNC);
+            if (got <= 0) return;
+            size -= static_cast<uint64_t>(got);
+        }
     }
 
     void finish_sending() { ::shutdown(fd_.get(), SHUT_WR); }
@@ -261,6 +274,27 @@ TEST_F(ServerTest, SlowReaderGetsEverythingAndDoesNotBlockOthers) {
     Peer other(server.port());
     EXPECT_EQ(other.ask("hello"), "echo:hello");
     for (int i = 0; i < 40; ++i) ASSERT_EQ(slow.receive().size(), contents_.size() + 7);
+}
+
+TEST_F(ServerTest, OneBusyClientDoesNotHoldUpTheOthers) {
+    Server& server = start();
+    Peer other(server.port());
+    std::atomic<bool> stop{false};
+    std::atomic<bool> finished{false};
+    Peer greedy(server.port());
+    greedy.send(frame_of("download"));
+    std::thread download([&] {
+        greedy.discard(6'000'000'000, stop);
+        finished = true;
+    });
+    int answers = 0;
+    while (!finished && answers < 100) {
+        EXPECT_EQ(other.ask("hello"), "echo:hello");
+        ++answers;
+    }
+    stop = true;
+    download.join();
+    EXPECT_EQ(answers, 100);
 }
 
 TEST_F(ServerTest, OversizedFrameIsCutOffAtOnce) {

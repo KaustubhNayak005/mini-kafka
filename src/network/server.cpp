@@ -28,6 +28,10 @@ constexpr size_t kReadChunk = 256 * 1024;
 constexpr size_t kReadAhead = 64 * 1024;    // how much of the next request to take in early
 constexpr size_t kSmallBuffer = 64 * 1024;  // an idle connection may keep buffers up to this size
 constexpr uint64_t kSendfileChunk = 1024 * 1024;
+// How much one connection may move before the others get their turn. epoll
+// reports it again right away if there is more to do.
+constexpr size_t kReceiveTurn = 1024 * 1024;
+constexpr uint64_t kSendTurn = 2 * 1024 * 1024;
 
 UniqueFd listen_on(const std::string& host, uint16_t port) {
     addrinfo hints{};
@@ -249,10 +253,11 @@ size_t Server::input_limit(const Connection& c) const {
 }
 
 void Server::receive(Connection& c) {
-    while (c.unread() < input_limit(c)) {
+    for (size_t received = 0; received < kReceiveTurn && c.unread() < input_limit(c);) {
         const ssize_t got = ::recv(c.fd.get(), scratch_.data(), scratch_.size(), 0);
         if (got > 0) {
             c.input.append(scratch_.data(), static_cast<size_t>(got));
+            received += static_cast<size_t>(got);
         } else if (got == 0) {
             c.peer_done = true;
             // Nobody is left to read the answer to a waiting request.
@@ -390,7 +395,8 @@ void Server::check_waiting() {
 }
 
 void Server::send_output(Connection& c) {
-    while (c.sending()) {
+    for (uint64_t moved = 0; c.sending();) {
+        if (moved >= kSendTurn) return;
         Reply::Chunk& chunk = c.output[c.output_index];
         const uint64_t text = chunk.bytes.size();
         ssize_t sent = 0;
@@ -414,6 +420,7 @@ void Server::send_output(Connection& c) {
             return;
         }
         c.output_sent += static_cast<uint64_t>(sent);
+        moved += static_cast<uint64_t>(sent);
     }
     c.output.clear();
     c.output_index = 0;
