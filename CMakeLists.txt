@@ -52,6 +52,9 @@ add_library(mk_broker STATIC
   src/broker/topic_manager.cpp)
 target_link_libraries(mk_broker PUBLIC mk_protocol mk_network)
 
+add_executable(minikafka-server src/server/main.cpp)
+target_link_libraries(minikafka-server PRIVATE mk_broker)
+
 if(MK_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
