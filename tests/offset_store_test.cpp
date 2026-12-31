@@ -63,3 +63,60 @@ TEST(OffsetStore, SurvivesARestartWithoutFlush) {
     EXPECT_EQ(store.get({"g", "t", 1}), (Progress{~uint64_t{0}, 0}));
     EXPECT_EQ(store.truncated_bytes(), 0u);
 }
+
+TEST(OffsetStore, SurvivesACutAtEveryByte) {
+    const TempDir source;
+    const fs::path file = source.path() / "offsets.log";
+    std::vector<uint64_t> ends;
+    {
+        OffsetStore store(file);
+        for (uint64_t i = 1; i <= 5; ++i) {
+            store.put({"group", "topic", 0}, {i, 0});
+            ends.push_back(store.file_bytes());
+        }
+    }
+    const std::string whole = read_file(file);
+    ASSERT_EQ(whole.size(), ends.back());
+    for (size_t cut = 0; cut <= whole.size(); ++cut) {
+        const TempDir dir;
+        write_file(dir.path() / "o", whole.substr(0, cut));
+        const auto survivors =
+            static_cast<size_t>(std::count_if(ends.begin(), ends.end(), [&](uint64_t end) { return end <= cut; }));
+        {
+            OffsetStore store(dir.path() / "o");
+            ASSERT_EQ(store.get({"group", "topic", 0}).value_or(Progress{}).offset, survivors) << "cut at " << cut;
+            ASSERT_EQ(store.truncated_bytes(), cut - (survivors > 0 ? ends[survivors - 1] : 0)) << "cut at " << cut;
+            store.put({"group", "topic", 0}, {100, 0});  // and it still works afterwards
+        }
+        ASSERT_EQ(OffsetStore(dir.path() / "o").get({"group", "topic", 0}), (Progress{100, 0}));
+    }
+}
+
+// Damage may cost progress (messages come again) but must never invent any.
+TEST(OffsetStore, DamageNeverGivesAWrongOffset) {
+    const TempDir source;
+    const fs::path file = source.path() / "offsets.log";
+    {
+        OffsetStore store(file);
+        for (uint64_t i = 1; i <= 4; ++i) store.put({"g", "t", 0}, {i * 1000, 0});
+    }
+    const std::string whole = read_file(file);
+    for (size_t at = 0; at < whole.size(); ++at) {
+        const TempDir dir;
+        std::string damaged = whole;
+        damaged[at] = static_cast<char>(damaged[at] ^ 0x10);
+        write_file(dir.path() / "o", damaged);
+        const auto value = OffsetStore(dir.path() / "o").get({"g", "t", 0});
+        const uint64_t intact = at / (whole.size() / 4);
+        ASSERT_EQ(value.value_or(Progress{}).offset, intact * 1000) << "damage at " << at;
+    }
+}
+
+TEST(OffsetStore, AFileOfSomethingElseIsAClearError) {
+    const TempDir dir;
+    std::string bytes;
+    encode_record(bytes, make_record("a perfectly good record", "but not one of ours"));
+    write_file(dir.path() / "o", bytes);
+    EXPECT_EQ(error_of([&] { OffsetStore(dir.path() / "o"); }), ErrorCode::kCorruptData);
+    EXPECT_EQ(read_file(dir.path() / "o"), bytes);  // left alone
+}
