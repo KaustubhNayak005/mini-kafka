@@ -281,3 +281,130 @@ TEST_F(BrokerTest, RandomFramesNeverBreakIt) {
     }
     EXPECT_EQ(decode_records(call(fetch_from("orders", {{0, 0}})).partitions[0].records).at(0).value, "safe");
 }
+
+TEST_F(BrokerTest, GroupWorkflow) {
+    create("orders", {1, 2, 40});
+    produce("orders", 0, {make_record("good"), make_record("bad"), make_record("last")});
+    EXPECT_EQ(call(JoinGroupRequest{"g", "orders", 0, 1}).assignments.at(0).offset, 0u);
+    EXPECT_EQ(error_of([&] { call(JoinGroupRequest{"g", "orders", 0, 1}, 2); }), ErrorCode::kPartitionOwned);
+    EXPECT_EQ(error_of([&] { call(CommitRequest{"g", "orders", 0, 1}, 2); }), ErrorCode::kNotOwner);
+
+    NackResponse r = call(NackRequest{"g", "orders", 0, 1, "broken"});
+    EXPECT_EQ(r.retry_after_ms, 40u);
+    const int before = wakes_;
+    r = call(NackRequest{"g", "orders", 0, 1, "broken"});
+    EXPECT_TRUE(r.dead_lettered);
+    EXPECT_GT(wakes_, before);  // somebody may be waiting for dead letters
+    EXPECT_EQ(decode_records(call(fetch_from("orders.dlq", {{0, 0}})).partitions[0].records).at(0).value, "bad");
+
+    broker_->disconnected(1);
+    EXPECT_EQ(call(JoinGroupRequest{"g", "orders", 0, 1}, 2).assignments.at(0).offset, 2u);
+    call(CommitRequest{"g", "orders", 0, 3}, 2);
+    const auto group = call(DescribeGroupRequest{"g", "orders"}).partitions.at(0);
+    EXPECT_EQ(group.committed, 3u);
+    EXPECT_EQ(group.lag(), 0u);
+    EXPECT_TRUE(group.owned);
+}
+
+TEST_F(BrokerTest, EverythingIsThereAfterARestart) {
+    create("orders", {2, 7, 10});
+    produce("orders", 1, {make_record("a"), make_record("b")});
+    call(JoinGroupRequest{"g", "orders", 0, 1});
+    call(CommitRequest{"g", "orders", 1, 1});
+    start(options_for(dir_.path() / "data"));
+
+    EXPECT_EQ(call(DescribeTopicRequest{"orders"}).config, (TopicConfig{2, 7, 10}));
+    EXPECT_FALSE(call(DescribeGroupRequest{"g", "orders"}).partitions.at(1).owned);  // connections do not survive
+    EXPECT_EQ(call(JoinGroupRequest{"g", "orders", 0, 1}).assignments.at(1).offset, 1u);
+    EXPECT_EQ(decode_records(call(fetch_from("orders", {{1, 1}})).partitions[0].records).at(0).value, "b");
+    EXPECT_EQ(produce("orders", 1, {make_record("c")}), 2u);
+}
+
+TEST_F(BrokerTest, OneBrokerPerDataFolder) {
+    try {
+        const Broker second(options_for(dir_.path() / "data"));
+        FAIL() << "expected an error";
+    } catch (const Error& e) {
+        EXPECT_THAT(e.what(), testing::HasSubstr("in use by another broker"));
+    }
+    broker_.reset();
+    EXPECT_NO_THROW(Broker(options_for(dir_.path() / "data")));
+}
+
+TEST_F(BrokerTest, OldSegmentsGoAwayInTheBackground) {
+    BrokerOptions options = options_for(dir_.path() / "short");
+    options.log.segment_bytes = 1000;
+    options.log.retention_bytes = 2000;
+    options.retention_interval = 10ms;
+    start(options);
+    create("orders");
+    for (int i = 0; i < 100; ++i) produce("orders", 0, {make_record(std::string(100, 'x'))});
+    EXPECT_TRUE(eventually([&] { return call(ListOffsetsRequest{"orders", 0}).start_offset > 50; }));
+    const auto part = call(fetch_from("orders", {{0, 0}})).partitions.at(0);
+    EXPECT_EQ(part.error, ErrorCode::kOffsetOutOfRange);
+    EXPECT_GT(part.start_offset, 50u);
+    EXPECT_FALSE(call(fetch_from("orders", {{0, 99}})).partitions.at(0).records.empty());
+}
+
+class BrokerConcurrency : public BrokerTest, public testing::WithParamInterface<FsyncMode> {};
+
+// Everything at once, as the worker threads would do it. Mostly here for
+// ThreadSanitizer, but the counting must come out right too.
+TEST_P(BrokerConcurrency, ProducersConsumersAndTheBackgroundThread) {
+    BrokerOptions options = options_for(dir_.path() / "busy");
+    options.log.fsync = GetParam();
+    options.log.segment_bytes = 5000;
+    options.fsync_interval = 1ms;
+    options.retention_interval = 1ms;
+    start(options);
+    create("orders", {2, 2, 0});
+
+    constexpr int kProducers = 3;
+    constexpr int kEach = 150;
+    constexpr uint64_t kPerPartition = kProducers * kEach;
+    std::vector<std::thread> threads;
+    for (int p = 0; p < kProducers; ++p) {
+        threads.emplace_back([&, p] {
+            for (int i = 0; i < kEach; ++i) {
+                for (uint32_t partition = 0; partition < 2; ++partition) {
+                    produce("orders", partition, {make_record(i % 10 == 3 ? "bad" : "good", std::to_string(p))});
+                }
+            }
+        });
+    }
+    std::atomic<uint64_t> dead{0};
+    std::atomic<uint64_t> handled{0};
+    for (uint32_t member = 0; member < 2; ++member) {
+        threads.emplace_back([&, member] {
+            const uint64_t connection = 100 + member;
+            uint64_t offset = call(JoinGroupRequest{"g", "orders", member, 2}, connection).assignments.at(0).offset;
+            while (offset < kPerPartition) {
+                const auto part = call(fetch_from("orders", {{member, offset}}), connection).partitions.at(0);
+                for (const Record& record : decode_records(part.records)) {
+                    ASSERT_EQ(record.offset, offset);
+                    while (record.value == "bad") {
+                        if (call(NackRequest{"g", "orders", member, offset, "bad"}, connection).dead_lettered) {
+                            ++dead;
+                            break;
+                        }
+                    }
+                    ++handled;
+                    ++offset;
+                }
+                call(CommitRequest{"g", "orders", member, offset}, connection);
+                call(DescribeGroupRequest{"g", "orders"}, connection);
+            }
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(handled, 2 * kPerPartition);
+    EXPECT_EQ(dead, 2u * kProducers * kEach / 10);
+    uint64_t saved = 0;
+    for (uint32_t p = 0; p < 2; ++p) saved += call(ListOffsetsRequest{"orders.dlq", p}).end_offset;
+    EXPECT_EQ(saved, dead);
+    for (const auto& p : call(DescribeGroupRequest{"g", "orders"}).partitions) EXPECT_EQ(p.lag(), 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryFsyncMode, BrokerConcurrency,
+                         testing::Values(FsyncMode::kAlways, FsyncMode::kInterval, FsyncMode::kNever),
+                         [](const auto& mode) { return std::string(fsync_mode_name(mode.param)); });
