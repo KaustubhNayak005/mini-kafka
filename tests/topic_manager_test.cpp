@@ -86,3 +86,62 @@ TEST(TopicManager, TopicsAndTheirMessagesSurviveARestart) {
     EXPECT_EQ(orders->partition(0).end_offset(), 0u);
     EXPECT_EQ(orders->partition(1).read_one(0).value, "hello");
 }
+
+TEST(TopicManager, HalfCreatedTopicIsClearedAway) {
+    const TempDir dir;
+    fs::create_directories(dir.path() / ".tmp-orders" / "0");
+    TopicManager topics(dir.path(), fast());
+    EXPECT_TRUE(topics.all().empty());
+    EXPECT_FALSE(fs::exists(dir.path() / ".tmp-orders"));
+    topics.create("orders", {});
+    EXPECT_TRUE(fs::exists(dir.path() / "orders" / "topic.meta"));
+}
+
+TEST(TopicManager, FailedCreationLeavesNothingBehind) {
+    const TempDir dir;
+    TopicManager topics(dir.path(), fast());
+    // Something the broker does not know about is in the way.
+    fs::create_directories(dir.path() / "orders" / "in the way");
+    EXPECT_EQ(error_of([&] { topics.create("orders", {}); }), ErrorCode::kStorage);
+    EXPECT_FALSE(fs::exists(dir.path() / ".tmp-orders"));
+    EXPECT_TRUE(fs::exists(dir.path() / "orders" / "in the way"));  // not ours to delete
+    EXPECT_EQ(error_of([&] { topics.get("orders"); }), ErrorCode::kUnknownTopic);
+
+    fs::remove_all(dir.path() / "orders");
+    EXPECT_NO_THROW(topics.create("orders", {}));
+}
+
+TEST(TopicManager, DamagedSettingsStopTheStartWithAClearMessage) {
+    const std::vector<std::string> damaged{
+        "",
+        "version=1\npartitions=2\nmax_attempts=5\n",                                     // one is missing
+        "version=1\npartitions=2\nmax_attempts=5\nretry_backoff_ms=10",                  // cut off
+        "version=1\npartitions=two\nmax_attempts=5\nretry_backoff_ms=10\n",              // not a number
+        "version=1\npartitions=2x\nmax_attempts=5\nretry_backoff_ms=10\n",               // nor this
+        "version=1\npartitions=0\nmax_attempts=5\nretry_backoff_ms=10\n",                // impossible
+        "version=1\npartitions=2\npartitions=2\nmax_attempts=5\nretry_backoff_ms=10\n",  // twice
+        "version=1\npartitions=2\nmax_attempts=5\nretry_backoff_ms=10\ncolour=3\n",      // unknown
+        "version=2\npartitions=2\nmax_attempts=5\nretry_backoff_ms=10\n",                // from the future
+        std::string(60, '\0'),
+    };
+    for (const std::string& text : damaged) {
+        const TempDir dir;
+        { TopicManager(dir.path(), fast()).create("orders", {2, 5, 10}); }
+        write_file(dir.path() / "orders" / "topic.meta", text);
+        EXPECT_EQ(error_of([&] { TopicManager(dir.path(), fast()); }), ErrorCode::kCorruptData) << text;
+        EXPECT_THAT(message_of([&] { TopicManager(dir.path(), fast()); }), testing::HasSubstr("topic.meta"));
+    }
+    const TempDir dir;
+    { TopicManager(dir.path(), fast()).create("orders", {}); }
+    fs::remove(dir.path() / "orders" / "topic.meta");
+    EXPECT_EQ(error_of([&] { TopicManager(dir.path(), fast()); }), ErrorCode::kCorruptData);
+}
+
+// Starting anyway would show an empty partition where there used to be data.
+TEST(TopicManager, MissingPartitionFolderStopsTheStart) {
+    const TempDir dir;
+    { TopicManager(dir.path(), fast()).create("orders", {3, 5, 10}); }
+    fs::remove_all(dir.path() / "orders" / "1");
+    EXPECT_EQ(error_of([&] { TopicManager(dir.path(), fast()); }), ErrorCode::kCorruptData);
+    EXPECT_FALSE(fs::exists(dir.path() / "orders" / "1"));
+}
