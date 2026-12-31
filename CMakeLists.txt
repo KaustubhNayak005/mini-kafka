@@ -33,6 +33,7 @@ add_library(mk_storage STATIC
   src/common/crc32c.cpp
   src/common/error.cpp
   src/common/file.cpp
+  src/storage/log.cpp
   src/storage/record.cpp
   src/storage/segment.cpp)
 target_include_directories(mk_storage PUBLIC src ${CMAKE_CURRENT_SOURCE_DIR})

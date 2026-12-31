@@ -1,0 +1,202 @@
+#include "storage/log.h"
+
+#include <algorithm>
+#include <charconv>
+
+#include "common/error.h"
+
+namespace mk {
+namespace fs = std::filesystem;
+
+std::optional<FsyncMode> parse_fsync_mode(std::string_view text) {
+    if (text == "always") return FsyncMode::kAlways;
+    if (text == "interval") return FsyncMode::kInterval;
+    if (text == "never") return FsyncMode::kNever;
+    return std::nullopt;
+}
+
+std::string_view fsync_mode_name(FsyncMode mode) {
+    switch (mode) {
+        case FsyncMode::kAlways: return "always";
+        case FsyncMode::kInterval: return "interval";
+        case FsyncMode::kNever: return "never";
+    }
+    return "unknown";
+}
+
+Log::Log(fs::path dir, LogOptions options) : dir_(std::move(dir)), options_(options) {
+    if (options_.segment_bytes == 0 || options_.segment_bytes > (uint64_t{1} << 31)) {
+        throw Error(ErrorCode::kInvalidArgument, "segment size must be between 1 byte and 2 GiB");
+    }
+    fs::create_directories(dir_);
+
+    std::vector<uint64_t> bases;
+    for (const auto& entry : fs::directory_iterator(dir_)) {
+        const std::string stem = entry.path().stem().string();
+        uint64_t base = 0;
+        const auto [end, error] = std::from_chars(stem.data(), stem.data() + stem.size(), base);
+        if (error != std::errc() || end != stem.data() + stem.size()) continue;
+        if (entry.path().extension() == ".log") bases.push_back(base);
+        // An index whose log is gone: deleting that segment was interrupted.
+        if (entry.path().extension() == ".index" && !fs::exists(dir_ / (stem + ".log"))) fs::remove(entry.path());
+    }
+    std::sort(bases.begin(), bases.end());
+
+    for (size_t i = 0; i + 1 < bases.size(); ++i) {
+        segments_.push_back(Segment::open_sealed(dir_, bases[i], bases[i + 1], options_.index_interval_bytes));
+    }
+    if (bases.empty()) {
+        segments_.push_back(Segment::create(dir_, 0, options_.index_interval_bytes));
+    } else {
+        segments_.push_back(Segment::recover(dir_, bases.back(), options_.index_interval_bytes));
+        truncated_bytes_ = segments_.back()->truncated_bytes();
+    }
+
+    const Mark end = end_mark_locked();
+    synced_offset_ = end.offset;
+    set_readable_locked(end);
+}
+
+Log::Mark Log::end_mark_locked() const {
+    const Segment& active = *segments_.back();
+    return {active.next_offset(), active.base_offset(), active.size()};
+}
+
+void Log::set_readable_locked(const Mark& mark) {
+    if (mark.offset < readable_.offset) return;
+    readable_ = mark;
+    readable_offset_.store(mark.offset, std::memory_order_release);
+}
+
+void Log::throw_if_failed_locked() const {
+    if (failed_) throw Error(ErrorCode::kStorage, "partition stopped after a disk error; restart the broker");
+}
+
+uint64_t Log::append(std::vector<Record>& records) {
+    uint64_t base = 0;
+    uint64_t end = 0;
+    {
+        std::lock_guard lock(mutex_);
+        throw_if_failed_locked();
+        base = segments_.back()->next_offset();
+        if (records.empty()) return base;
+
+        const int64_t now = now_ms();
+        std::string encoded;
+        uint64_t offset = base;
+        for (Record& record : records) {
+            record.offset = offset++;
+            if (record.timestamp_ms == 0) record.timestamp_ms = now;
+            encode_record(encoded, record);
+        }
+
+        if (segments_.back()->size() > 0 && segments_.back()->size() + encoded.size() > options_.segment_bytes) {
+            roll_locked();
+        }
+        segments_.back()->append(encoded, records.size());
+        end = offset;
+        if (options_.fsync != FsyncMode::kAlways) set_readable_locked(end_mark_locked());
+    }
+    if (options_.fsync == FsyncMode::kAlways) sync_through(end);
+    return base;
+}
+
+void Log::roll_locked() {
+    // Everything in a finished segment is on disk before the next one exists.
+    // Recovery relies on this: only the last segment can have a torn end.
+    try {
+        segments_.back()->seal();
+    } catch (const Error&) {
+        failed_ = true;
+        throw;
+    }
+    segments_.push_back(Segment::create(dir_, segments_.back()->next_offset(), options_.index_interval_bytes));
+}
+
+// Makes every record before `offset` durable. This is a group commit: while
+// one thread waits for the disk, others append and queue on flush_mutex_, and
+// the next fsync covers all of them at once.
+void Log::sync_through(uint64_t offset) {
+    if (synced_offset_.load(std::memory_order_acquire) >= offset) return;
+    std::lock_guard flush_lock(flush_mutex_);
+    if (synced_offset_.load(std::memory_order_acquire) >= offset) return;
+
+    std::shared_ptr<Segment> active;
+    Mark end;
+    {
+        std::lock_guard lock(mutex_);
+        throw_if_failed_locked();
+        active = segments_.back();
+        end = end_mark_locked();
+    }
+    try {
+        active->sync();
+    } catch (const Error&) {
+        // After a failed fsync Linux may drop the data and report success next
+        // time, so trying again would be a lie. Stop taking writes instead.
+        std::lock_guard lock(mutex_);
+        failed_ = true;
+        throw;
+    }
+    synced_offset_.store(end.offset, std::memory_order_release);
+    std::lock_guard lock(mutex_);
+    set_readable_locked(end);
+}
+
+void Log::flush() {
+    uint64_t end = 0;
+    {
+        std::lock_guard lock(mutex_);
+        end = segments_.back()->next_offset();
+    }
+    sync_through(end);
+}
+
+uint64_t Log::start_offset() const {
+    std::lock_guard lock(mutex_);
+    return segments_.front()->base_offset();
+}
+
+size_t Log::segment_count() const {
+    std::lock_guard lock(mutex_);
+    return segments_.size();
+}
+
+Log::ReadResult Log::read(uint64_t offset, uint64_t max_bytes) const {
+    ReadResult result;
+    std::shared_ptr<Segment> segment;
+    uint64_t hint = 0;
+    uint64_t limit = 0;
+    {
+        std::lock_guard lock(mutex_);
+        result.start_offset = segments_.front()->base_offset();
+        result.end_offset = readable_.offset;
+        if (offset < result.start_offset || offset > result.end_offset) {
+            throw Error(ErrorCode::kOffsetOutOfRange, "offset " + std::to_string(offset) + " is outside " +
+                                                          std::to_string(result.start_offset) + ".." +
+                                                          std::to_string(result.end_offset));
+        }
+        if (offset == result.end_offset) return result;
+
+        const auto after = std::upper_bound(segments_.begin(), segments_.end(), offset,
+                                            [](uint64_t value, const auto& s) { return value < s->base_offset(); });
+        segment = *std::prev(after);
+        hint = segment->index_floor(offset);
+        limit = segment->base_offset() == readable_.segment_base ? readable_.position : segment->size();
+    }
+    // From here on we only look at bytes that can no longer change.
+    const uint64_t position = segment->find_position(offset, hint, limit);
+    const uint64_t length = std::max(max_bytes, segment->record_size_at(position));
+    result.data = segment->slice(position, std::min(length, limit - position));
+    return result;
+}
+
+Record Log::read_one(uint64_t offset) const {
+    const ReadResult result = read(offset, 1);
+    if (result.data.length == 0) throw Error(ErrorCode::kOffsetOutOfRange, "no record at this offset yet");
+    std::vector<Record> records = decode_records(read_slice(result.data));
+    if (records.empty()) throw Error(ErrorCode::kCorruptData, "record is cut off");
+    return std::move(records.front());
+}
+
+}  // namespace mk
