@@ -411,6 +411,74 @@ TEST(LogErrors, FailedWriteIsUndone) {
     expect_values(log, 0, 5);
 }
 
+// A folder with the name of the next file stands in for a full disk: the new
+// segment cannot be created. That must pass once there is space again.
+TEST(LogErrors, FailingToStartANewSegmentIsNotForEver) {
+    for (const std::string extension : {".log", ".index"}) {
+        SCOPED_TRACE(extension);
+        const TempDir dir;
+        {
+            Log log(dir.path(), small_segments());
+            append_values(log, 0, 3);
+            const fs::path obstacle = dir.path() / (Segment::file_stem(3) + extension);
+            fs::create_directory(obstacle);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                std::vector<Record> big{make_record(std::string(400, 'x'))};
+                EXPECT_EQ(error_of([&] { log.append(big); }), ErrorCode::kStorage);
+            }
+            EXPECT_EQ(log.end_offset(), 3u);
+            append_values(log, 3, 5);  // small enough for the old segment
+            EXPECT_EQ(log.segment_count(), 1u);
+            fs::remove(obstacle);
+        }
+        // Nothing may be left over that hides the last two after a restart.
+        Log log(dir.path(), small_segments());
+        expect_values(log, 0, 5);
+        append_values(log, 5, 40);
+        EXPECT_GT(log.segment_count(), 2u);
+        expect_values(log, 0, 40);
+    }
+}
+
+TEST(LogErrors, WritingGoesOnAfterANewSegmentCouldNotBeStarted) {
+    const TempDir dir;
+    Log log(dir.path(), small_segments());
+    append_values(log, 0, 3);
+    const fs::path obstacle = dir.path() / (Segment::file_stem(3) + ".log");
+    fs::create_directory(obstacle);
+    std::vector<Record> big{make_record(std::string(400, 'x'))};
+    EXPECT_EQ(error_of([&] { log.append(big); }), ErrorCode::kStorage);
+    fs::remove(obstacle);
+    EXPECT_EQ(log.append(big), 3u);
+    EXPECT_EQ(log.segment_count(), 2u);
+    EXPECT_EQ(read_all(log, 0).size(), 4u);
+}
+
+// The index is only a shortcut that can be rebuilt. Not being able to write it
+// is no reason to refuse messages.
+TEST(LogErrors, AnIndexThatCannotBeWrittenStopsNothing) {
+    const TempDir dir;
+    const fs::path next_log = dir.path() / (Segment::file_stem(3) + ".log");
+    const fs::path index = dir.path() / (Segment::file_stem(0) + ".index");
+    {
+        Log log(dir.path(), small_segments());
+        append_values(log, 0, 3);
+        fs::create_directory(next_log);
+        std::vector<Record> big{make_record(std::string(400, 'x'))};
+        EXPECT_EQ(error_of([&] { log.append(big); }), ErrorCode::kStorage);
+        append_values(log, 3, 5);  // needs a new index entry, but that file is closed
+        fs::remove(next_log);
+        fs::remove(index);
+        fs::create_directory(index);
+        append_values(log, 5, 20);
+        EXPECT_GT(log.segment_count(), 1u);
+        expect_values(log, 0, 20);
+    }
+    fs::remove(index);
+    const Log log(dir.path(), small_segments());
+    expect_values(log, 0, 20);
+}
+
 TEST(LogErrors, ImpossibleOptionsAreRefused) {
     const TempDir dir;
     LogOptions options;

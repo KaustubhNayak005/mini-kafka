@@ -70,7 +70,12 @@ public:
     void append(std::string_view records, uint64_t record_count);
 
     void sync();
-    void seal();  // sync both files and stop writing
+
+    // Makes the segment ready for a next one: both files are on disk and the
+    // index is closed. Appending is still possible, in case the next segment
+    // cannot be created; seal it again after that.
+    void seal();
+
     void remove_files();
 
     uint64_t base_offset() const { return base_offset_; }

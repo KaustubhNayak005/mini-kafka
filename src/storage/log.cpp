@@ -110,7 +110,16 @@ void Log::roll_locked() {
         failed_ = true;
         throw;
     }
-    segments_.push_back(Segment::create(dir_, segments_.back()->next_offset(), options_.index_interval_bytes));
+    const uint64_t next = segments_.back()->next_offset();
+    try {
+        segments_.push_back(Segment::create(dir_, next, options_.index_interval_bytes));
+    } catch (const Error&) {
+        // Usually a full disk. The old segment stays in use, and the next append
+        // tries again. But if the new .log file does exist, the old segment must
+        // not grow: after a restart it would seem to end where the new one starts.
+        if (fs::is_regular_file(dir_ / (Segment::file_stem(next) + ".log"))) failed_ = true;
+        throw;
+    }
 }
 
 // Makes every record before `offset` durable. This is a group commit: while
