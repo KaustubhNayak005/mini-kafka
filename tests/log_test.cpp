@@ -307,3 +307,77 @@ TEST(LogRecovery, ManyRestartsWithRandomCuts) {
     }
     EXPECT_GT(count, 50);
 }
+
+TEST(LogRetention, BySizeDeletesOldestSegmentsOnly) {
+    const TempDir dir;
+    LogOptions options = small_segments();
+    options.retention_bytes = 1000;
+    Log log(dir.path(), options);
+    append_values(log, 0, 100);
+    const size_t before = log.segment_count();
+    const size_t removed = log.enforce_retention(now_ms());
+    EXPECT_GT(removed, 0u);
+    EXPECT_EQ(log.segment_count(), before - removed);
+    EXPECT_EQ(files_with(dir.path(), ".log").size(), log.segment_count());
+    EXPECT_EQ(files_with(dir.path(), ".index").size(), log.segment_count());
+
+    uint64_t kept = 0;
+    for (const fs::path& path : files_with(dir.path(), ".log")) kept += fs::file_size(path);
+    EXPECT_GE(kept, 1000u);
+    EXPECT_LT(kept, 1000u + 2 * options.segment_bytes);
+
+    const uint64_t start = log.start_offset();
+    EXPECT_GT(start, 0u);
+    EXPECT_EQ(error_of([&] { log.read(start - 1, kPlenty); }), ErrorCode::kOffsetOutOfRange);
+    expect_values(log, start, static_cast<int>(100 - start));
+    EXPECT_EQ(log.enforce_retention(now_ms()), 0u);
+
+    const Log reopened(dir.path(), options);
+    EXPECT_EQ(reopened.start_offset(), start);
+    EXPECT_EQ(reopened.end_offset(), 100u);
+}
+
+TEST(LogRetention, ByAgeAlsoClearsAQuietTopicButKeepsNumbering) {
+    const TempDir dir;
+    LogOptions options = small_segments();
+    options.retention_ms = 60'000;
+    Log log(dir.path(), options);
+    append_values(log, 0, 50);
+    EXPECT_EQ(log.enforce_retention(now_ms()), 0u);
+    for (const fs::path& path : files_with(dir.path(), ".log")) make_older(path, 3600);
+    EXPECT_GT(log.enforce_retention(now_ms()), 0u);
+    EXPECT_EQ(log.start_offset(), 50u);
+    EXPECT_EQ(log.end_offset(), 50u);
+    append_values(log, 50, 51);
+    expect_values(log, 50, 1);
+    expect_values(Log(dir.path(), options), 50, 1);
+}
+
+TEST(LogRetention, OffByDefault) {
+    const TempDir dir;
+    Log log(dir.path(), small_segments());
+    append_values(log, 0, 50);
+    EXPECT_EQ(log.enforce_retention(now_ms() + 1'000'000'000), 0u);
+    EXPECT_EQ(log.start_offset(), 0u);
+}
+
+TEST(LogRetention, ReaderKeepsItsDataWhileTheFileIsDeleted) {
+    const TempDir dir;
+    LogOptions options = small_segments();
+    options.retention_bytes = 0;
+    Log log(dir.path(), options);
+    append_values(log, 0, 50);
+    const auto held = log.read(0, kPlenty);
+    EXPECT_GT(log.enforce_retention(now_ms()), 0u);
+    EXPECT_EQ(decode_records(read_slice(held.data)).front().value, "value-0");
+}
+
+TEST(LogRetention, LeftoverIndexFromAnInterruptedDeleteIsCleanedUp) {
+    const TempDir dir;
+    { append_values(*std::make_unique<Log>(dir.path(), small_segments()), 0, 50); }
+    fs::remove(files_with(dir.path(), ".log").front());
+    const Log log(dir.path(), small_segments());
+    EXPECT_GT(log.start_offset(), 0u);
+    EXPECT_EQ(files_with(dir.path(), ".index").size(), log.segment_count());
+    expect_values(log, log.start_offset(), static_cast<int>(50 - log.start_offset()));
+}
