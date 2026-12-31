@@ -271,6 +271,22 @@ TEST(LogRecovery, RebuildsMissingOrBrokenIndexes) {
     expect_values(Log(dir.path(), small_segments()), 0, 60);
 }
 
+// Its size decides how much memory is needed to load it, so it must not be
+// believed blindly.
+TEST(LogRecovery, AnIndexOfAbsurdSizeIsRebuilt) {
+    const TempDir dir;
+    {
+        Log log(dir.path(), small_segments());
+        append_values(log, 0, 20);
+    }
+    const auto indexes = files_with(dir.path(), ".index");
+    ASSERT_GT(indexes.size(), 2u);
+    fs::resize_file(indexes.front(), uint64_t{1} << 40);  // takes no space on the disk
+    const Log log(dir.path(), small_segments());
+    expect_values(log, 0, 20);
+    EXPECT_LT(fs::file_size(indexes.front()), 1000u);
+}
+
 TEST(LogRecovery, PlausibleButWrongIndexOnlyCostsTime) {
     const TempDir dir;
     { append_values(*std::make_unique<Log>(dir.path(), small_segments(100'000)), 0, 60); }

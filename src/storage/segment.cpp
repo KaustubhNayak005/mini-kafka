@@ -254,7 +254,8 @@ bool Segment::load_index() {
     if (!std::filesystem::exists(index_path_)) return false;
     const UniqueFd fd = open_file(index_path_, O_RDONLY);
     const uint64_t bytes = file_size(fd.get());
-    if (bytes % sizeof(IndexEntry) != 0 || (bytes == 0) != (size_ == 0)) return false;
+    // Every entry stands for a record that is larger than the entry.
+    if (bytes > size_ || bytes % sizeof(IndexEntry) != 0 || (bytes == 0) != (size_ == 0)) return false;
 
     index_.resize(bytes / sizeof(IndexEntry));
     if (pread_up_to(fd.get(), reinterpret_cast<char*>(index_.data()), bytes, 0) != bytes) return false;
