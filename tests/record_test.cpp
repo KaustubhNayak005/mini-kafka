@@ -50,3 +50,21 @@ TEST(Record, EncodingAppendsToWhatIsThere) {
     EXPECT_EQ(out.substr(0, 6), "prefix");
     EXPECT_EQ(decode_record(std::string_view(out).substr(6)), sample());
 }
+
+TEST(Record, EveryPossibleCutIsIncomplete) {
+    const std::string bytes = encoded(sample());
+    for (size_t size = 0; size < bytes.size(); ++size) {
+        EXPECT_EQ(check_record(std::string_view(bytes).substr(0, size)).status, RecordStatus::kIncomplete)
+            << "cut to " << size;
+    }
+}
+
+// The reason checksums exist: hello must never quietly become jello.
+TEST(Record, EverySingleBitFlipIsNoticed) {
+    const std::string good = encoded(sample());
+    for (size_t bit = 0; bit < good.size() * 8; ++bit) {
+        std::string bad = good;
+        bad[bit / 8] = static_cast<char>(bad[bit / 8] ^ (1 << (bit % 8)));
+        EXPECT_NE(check_record(bad).status, RecordStatus::kOk) << "bit " << bit;
+    }
+}
