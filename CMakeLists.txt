@@ -16,10 +16,15 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MK_BUILD_TESTS "Build the tests" ON)
 option(MK_WERROR "Treat compiler warnings as errors" OFF)
+set(MK_SANITIZE "" CACHE STRING "Sanitizers to build with: 'address,undefined' or 'thread'")
 
 add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor -Woverloaded-virtual)
 if(MK_WERROR)
   add_compile_options(-Werror)
+endif()
+if(MK_SANITIZE)
+  add_compile_options(-fsanitize=${MK_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  add_link_options(-fsanitize=${MK_SANITIZE})
 endif()
 
 find_package(Threads REQUIRED)
