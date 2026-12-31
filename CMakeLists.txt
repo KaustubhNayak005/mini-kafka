@@ -61,6 +61,9 @@ add_library(mk_client STATIC
   client/producer.cpp)
 target_link_libraries(mk_client PUBLIC mk_protocol)
 
+add_executable(minikafka cli/main.cpp)
+target_link_libraries(minikafka PRIVATE mk_client)
+
 if(MK_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
