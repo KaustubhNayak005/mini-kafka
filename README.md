@@ -46,6 +46,27 @@ docker build -t mini-kafka .
 docker run --rm -p 127.0.0.1:9092:9092 -v mini-kafka-data:/data mini-kafka
 ```
 
+## Use it from C++
+
+```cpp
+#include "client/consumer.h"
+#include "client/producer.h"
+
+mk::client::Producer producer("orders");
+producer.send("2 pizzas", "alice");  // same key, same partition, so in order
+producer.flush();                    // returns once the broker has saved it
+
+mk::client::ConsumerOptions options;
+options.group = "kitchen";
+options.topic = "orders";
+mk::client::Consumer consumer(options);
+
+std::atomic<bool> stop{false};
+consumer.run([](const mk::client::Message& message) {
+    cook(message.record.value);      // throw, and the message is tried again later
+}, stop);
+```
+
 ## License
 
 [MIT](LICENSE)
