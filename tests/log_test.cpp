@@ -497,6 +497,12 @@ TEST(LogErrors, AnIndexThatCannotBeWrittenStopsNothing) {
     expect_values(log, 0, 20);
 }
 
+TEST(LogErrors, AFolderThatIsNotAFolder) {
+    const TempDir dir;
+    write_file(dir.path() / "file", "");
+    EXPECT_EQ(error_of([&] { Log log(dir.path() / "file", {}); }), ErrorCode::kStorage);
+}
+
 TEST(LogErrors, ImpossibleOptionsAreRefused) {
     const TempDir dir;
     LogOptions options;

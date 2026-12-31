@@ -24,7 +24,7 @@ std::string_view fsync_mode_name(FsyncMode mode) {
     return "unknown";
 }
 
-Log::Log(fs::path dir, LogOptions options) : dir_(std::move(dir)), options_(options) {
+Log::Log(fs::path dir, LogOptions options) try : dir_(std::move(dir)), options_(options) {
     if (options_.segment_bytes == 0 || options_.segment_bytes > (uint64_t{1} << 31)) {
         throw Error(ErrorCode::kInvalidArgument, "segment size must be between 1 byte and 2 GiB");
     }
@@ -56,6 +56,8 @@ Log::Log(fs::path dir, LogOptions options) : dir_(std::move(dir)), options_(opti
     const Mark end = end_mark_locked();
     synced_offset_ = end.offset;
     set_readable_locked(end);
+} catch (const fs::filesystem_error& e) {
+    throw Error(ErrorCode::kStorage, e.what());
 }
 
 Log::Mark Log::end_mark_locked() const {
