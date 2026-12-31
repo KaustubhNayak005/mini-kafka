@@ -209,7 +209,7 @@ Handlers should therefore cope with repeats, for example by remembering the IDs 
 
 - **One machine.** If its disk dies, the messages are gone. Replication is Kafka's answer, and it is not here.
 - **No security.** No passwords and no encryption. The broker listens on `127.0.0.1` unless told otherwise. Do not open it to a network you do not trust.
-- **The crash tests kill the broker, not the power.** `kill -9` proves that recovery works and that confirmed messages survive the process. It does not prove that they survive a power failure, because the kernel's memory stays intact. That promise rests on `fdatasync` and the disk doing what they say.
+- **Power failures are simulated, not real.** A test plays the disk and checks what the log does with everything a power failure could leave behind (see below). Whether `fdatasync` and a real disk do what they say is out of its reach. The simulation covers the messages, not the saved group positions. If those are lost, messages are delivered again.
 - **`sendfile()` can hold up the network thread.** Data that is not in memory has to come from the disk, and other connections wait meanwhile. Recent messages are nearly always in memory; a consumer reading very old data can cause short pauses.
 - **Damage in older segments is found late.** Only the last segment is checked at startup. Damage elsewhere is noticed when a consumer checks the checksum, or with `minikafka inspect`.
 - **Fixed consumer assignment**, as described above.
@@ -219,6 +219,7 @@ Handlers should therefore cope with repeats, for example by remembering the IDs 
 
 - **Unit tests** for every layer. Recovery is tested by cutting a file at every possible byte and by damaging every byte in turn.
 - **A failing disk**: tests replace `write`, `fsync` and others with versions that fail on request, at the worst possible moment.
+- **Power failure**: a test records every change a log makes to its files and pulls the plug after each one. It then builds disks that could be left behind, with everything that was flushed and any part of what was not, and starts the log on each of them. Taking any single safety step out of the storage code makes this test fail.
 - **Random input** against every decoder: bad bytes must give an error, never a crash.
 - **Sanitizers**: all tests also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
 - **Crash tests** start the real server, send messages, stop it with `kill -9` at random moments, restart it and check that every confirmed message is still there.
