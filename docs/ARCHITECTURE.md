@@ -152,3 +152,68 @@ sequenceDiagram
 A consumer that has read everything would otherwise have to ask again and again. Instead it says how long it is willing to wait. If there is nothing to read, the handler returns a condition ("is there anything after offset 57?") and the network thread parks the request.
 
 The dangerous moment is between "I looked and found nothing" and "I am now waiting". A message that arrives in between would wake nobody. So the network thread checks the condition once more **after** the request is parked. A message that came earlier is seen by that check, and one that comes later triggers a wake-up.
+
+## Topics and partitions
+
+A topic is split into partitions, each with its own log, lock and numbering. Order is guaranteed within a partition, not across them. The client library sends messages with the same key to the same partition, so everything about one customer stays in order while different partitions work in parallel.
+
+## Consumer groups
+
+A group is a set of consumers that share the work. The broker remembers one position per group, topic and partition: the **committed offset**, which is the next message to read.
+
+Assignment is fixed: a consumer says "I am number 1 of 3" and gets every partition where `partition % 3 == 1`. The partitions are leased to its connection and freed when it closes. If two consumers claim the same number, the second is refused, so two of them never work through the same partition at once.
+
+Kafka moves partitions automatically when consumers come and go. That needs heartbeats, timeouts and a coordination protocol, and it is one of the hardest parts of Kafka. Here it was left out on purpose. The price: if one of three consumers stays away, its partitions wait until it is back.
+
+Committed offsets are kept in a small append-only file of their own, `offsets.log`, which uses the same record format. When most of it is out of date, it is replaced by a new file with only the latest values, in one atomic step (write a new file, flush it, rename it over the old one).
+
+A commit is in the file before it is confirmed, so it survives a killed broker. It is flushed to disk in the background, not at once. A power failure can therefore undo the last moment of commits, and those messages are delivered again. That fits the delivery guarantee below and saves every consumer from waiting for the disk. In the same way, a committed offset beyond the end of the log, which a power failure can cause with `interval` or `never`, is moved back to the end.
+
+A consumer whose computer disappears without closing the connection is noticed by TCP keep-alive after about a minute. Until then its partitions stay leased.
+
+### Retries and dead letters
+
+A message that a consumer cannot handle must not block everything behind it for ever, and must not disappear either.
+
+```mermaid
+flowchart TD
+    A[Read message] --> B{Handler<br/>succeeded?}
+    B -->|yes| C[Commit next offset]
+    B -->|no| D[NACK: count the failure]
+    D --> E{max attempts<br/>reached?}
+    E -->|no| F[Wait: 1 s, 2 s, 4 s...<br/>at most 1 minute] --> A
+    E -->|yes| G[Copy to topic.dlq<br/>and flush it]
+    G --> C
+```
+
+The broker keeps the number of failures next to the committed offset, so it survives restarts of both sides. Only the partition with the failing message waits; the consumer carries on with its others.
+
+The order of the last two steps matters: the copy is flushed **before** the group moves on. A crash in between leaves the message in both places. The other way round it could be in neither.
+
+The copy keeps its key, value, timestamp and headers. More headers say where it came from, which group gave up, after how many attempts, and why. The dead-letter topic is an ordinary topic that can be read like any other. Messages in it are never dead-lettered again.
+
+## Delivery guarantee
+
+**At least once.** A confirmed message reaches every group, but possibly more than once:
+
+- A producer whose connection breaks before the answer arrives cannot know whether the message was saved. It sends it again.
+- A consumer that dies after handling a message but before committing gets it again.
+
+Handlers should therefore cope with repeats, for example by remembering the IDs of finished orders. Kafka avoids the first kind with numbered producers and the second with transactions; mini-kafka has neither.
+
+## Limits, honestly
+
+- **One machine.** If its disk dies, the messages are gone. Replication is Kafka's answer, and it is not here.
+- **No security.** No passwords and no encryption. The broker listens on `127.0.0.1` unless told otherwise. Do not open it to a network you do not trust.
+- **The crash tests kill the broker, not the power.** `kill -9` proves that recovery works and that confirmed messages survive the process. It does not prove that they survive a power failure, because the kernel's memory stays intact. That promise rests on `fdatasync` and the disk doing what they say.
+- **`sendfile()` can hold up the network thread.** Data that is not in memory has to come from the disk, and other connections wait meanwhile. Recent messages are nearly always in memory; a consumer reading very old data can cause short pauses.
+- **Damage in older segments is found late.** Only the last segment is checked at startup. Damage elsewhere is noticed when a consumer checks the checksum, or with `minikafka inspect`.
+- **Fixed consumer assignment**, as described above.
+- **Linux only.** It uses `epoll`, `eventfd` and `sendfile`.
+
+## How it is tested
+
+- **Unit tests** for every layer. Recovery is tested by cutting a file at every possible byte and by damaging every byte in turn.
+- **Random input** against every decoder: bad bytes must give an error, never a crash.
+- **Sanitizers**: all tests also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
+- **Crash tests** start the real server, send messages, stop it with `kill -9` at random moments, restart it and check that every confirmed message is still there.
