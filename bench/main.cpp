@@ -1,9 +1,10 @@
 // minikafka-bench: measures a running broker.
 //
-// Two runs, one after the other, on topics of their own:
+// Three runs, one after the other, on topics of their own:
 //   1. producers save batches as fast as the broker confirms them
 //   2. a consumer group reads everything back, and we count that nothing is
 //      missing or repeated
+//   3. single messages at a fixed, modest rate, timed from producer to consumer
 
 #include <unistd.h>
 
@@ -27,6 +28,7 @@
 
 #include "client/client.h"
 #include "client/consumer.h"
+#include "common/bytes.h"
 
 namespace {
 
@@ -45,8 +47,9 @@ Usage: minikafka-bench [options]
   --producers N     producer threads, one connection each (default 4)
   --consumers N     consumer threads, one connection each (default 4)
   --partitions N    partitions of the topic (default 4)
+  --rate N          messages per second for the latency run (default 200)
 
-It creates a topic with a new name and leaves it there, so point it at a
+It creates two topics with new names and leaves them there, so point it at a
 broker with a throwaway data folder.
 )";
 
@@ -58,6 +61,7 @@ struct Settings {
     uint32_t producers = 4;
     uint32_t consumers = 4;
     uint32_t partitions = 4;
+    uint32_t rate = 200;
 };
 
 class UsageError : public std::runtime_error {
@@ -101,6 +105,8 @@ Settings parse(int argc, char** argv) {
             set_number<uint32_t>(s.consumers, name, value, 1, 1000);
         } else if (name == "--partitions") {
             set_number<uint32_t>(s.partitions, name, value, 1, 1024);
+        } else if (name == "--rate") {
+            set_number<uint32_t>(s.rate, name, value, 1, 100'000);
         } else {
             throw UsageError("unknown option " + name);
         }
@@ -230,6 +236,74 @@ bool consume_run(const Settings& s, const std::string& topic) {
     return false;
 }
 
+bool latency_run(const Settings& s, const std::string& topic) {
+    const uint32_t count = std::max(s.rate * 5, 100u);
+    const auto interval = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / s.rate));
+    std::vector<double> latencies;
+    std::atomic<bool> producer_done{false};
+    double took = 0;
+    // The first message only makes sure that the consumer is listening.
+    client::Client(s.broker).produce(topic, 0, {Record{}});
+    std::atomic<bool> consumer_ready{false};
+
+    const auto produce = [&] {
+        while (!consumer_ready) std::this_thread::sleep_for(milliseconds(1));
+        client::Client broker(s.broker);
+        broker.ping();
+        const Clock::time_point start = Clock::now();
+        for (uint32_t i = 0; i < count; ++i) {
+            // Timed from when the message was due, not from when it could be
+            // sent: otherwise a slow broker would hide its own delays.
+            const Clock::time_point due = start + i * interval;
+            std::this_thread::sleep_until(due);
+            Record record;
+            record.value.resize(std::max<size_t>(s.size, sizeof(int64_t)), 'x');
+            store_le(record.value.data(), static_cast<int64_t>(due.time_since_epoch().count()));
+            broker.produce(topic, 0, {std::move(record)});
+        }
+        took = seconds_since(start);
+    };
+    const auto consume = [&] {
+        client::ConsumerOptions options;
+        options.client = s.broker;
+        options.group = "bench";
+        options.topic = topic;
+        client::Consumer consumer(options);
+        Clock::time_point give_up = Clock::time_point::max();
+        while (latencies.size() < count && Clock::now() < give_up) {
+            for (const client::Message& m : consumer.poll()) {
+                const Clock::time_point now = Clock::now();
+                if (m.record.offset > 0) {
+                    const Clock::time_point due{Clock::duration(load_le<int64_t>(m.record.value.data()))};
+                    latencies.push_back(ms(now - due));
+                }
+                consumer.commit(m);
+            }
+            consumer_ready = true;
+            if (producer_done && give_up == Clock::time_point::max()) give_up = Clock::now() + std::chrono::seconds(10);
+        }
+    };
+    run_threads(2, [&](uint32_t role) {
+        // Whatever happens to one side, the other must not wait for it for ever.
+        std::atomic<bool>& finished = role == 0 ? producer_done : consumer_ready;
+        try {
+            role == 0 ? produce() : consume();
+        } catch (...) {
+            finished = true;
+            throw;
+        }
+        finished = true;
+    });
+    if (latencies.size() != count) {
+        std::printf("  check                  FAILED: sent %u single messages, received %zu\n", count,
+                    latencies.size());
+        return false;
+    }
+    print_latency("producer to consumer", std::move(latencies));
+    std::printf("  %-22s asked for %u messages/s, sent %.0f/s\n", "rate", s.rate, count / took);
+    return true;
+}
+
 int run(const Settings& s) {
     const std::string name = "bench-" + std::to_string(::getpid()) + "-" +
                              std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
@@ -237,6 +311,7 @@ int run(const Settings& s) {
     protocol::TopicConfig config;
     config.partitions = s.partitions;
     admin.create_topic(name, config);
+    admin.create_topic(name + "-latency");
 
     std::printf("Throughput: %llu messages of %u bytes, batches of %u, %u partitions, %u producers, %u consumers\n",
                 static_cast<unsigned long long>(s.messages), s.size, s.batch, s.partitions, s.producers, s.consumers);
@@ -245,6 +320,10 @@ int run(const Settings& s) {
     std::fflush(stdout);
     bool good = consume_run(s, name);
 
+    std::printf("Latency: single messages of %u bytes at %u per second\n", std::max<uint32_t>(s.size, sizeof(int64_t)),
+                s.rate);
+    std::fflush(stdout);
+    good = latency_run(s, name + "-latency") && good;
     std::printf(
         "Note: the messages read back were written moments before, so they come from memory, not from the disk.\n"
         "MB = 1,000,000 bytes of message content. How safe a confirmed message is depends on the broker's --fsync.\n");
