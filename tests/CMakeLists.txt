@@ -10,6 +10,11 @@ include(GoogleTest)
 function(mk_test name)
   add_executable(${name} ${name}.cpp)
   target_link_libraries(${name} PRIVATE ${ARGN} GTest::gmock GTest::gtest_main)
+  if(MK_SANITIZE MATCHES "thread")
+    # Newer kernels place memory where GCC 13's ThreadSanitizer cannot cope.
+    # "setarch -R" turns address randomisation off for the test program only.
+    set_target_properties(${name} PROPERTIES CROSSCOMPILING_EMULATOR "setarch;-R")
+  endif()
   gtest_discover_tests(${name} DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 120)
 endfunction()
 
