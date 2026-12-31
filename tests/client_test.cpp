@@ -11,6 +11,7 @@
 #include <mutex>
 #include <set>
 
+#include "client/producer.h"
 #include "test_broker.h"
 
 using namespace mk;
@@ -177,9 +178,18 @@ class ClientTest : public testing::Test {
 protected:
     ClientTest() : broker_(std::make_unique<TestBroker>(fast(dir_.path()))) {}
 
+    ProducerOptions producer_options() const {
+        ProducerOptions options;
+        options.client = broker_->client_options();
+        options.retry_backoff = 5ms;
+        return options;
+    }
+
     TempDir dir_;
     std::unique_ptr<TestBroker> broker_;
 };
+
+using ProducerTest = ClientTest;
 
 }  // namespace
 
@@ -337,4 +347,80 @@ TEST(ClientErrors, LateAnswerIsNotTakenForTheNextOne) {
     EXPECT_EQ(connection_error_of([&] { impatient.produce("t", 0, {}); }), "no answer in time");
     std::this_thread::sleep_for(250ms);
     EXPECT_EQ(impatient.produce("t", 0, {}), 2u);
+}
+
+TEST_F(ProducerTest, SameKeySamePartitionInOrder) {
+    broker_->client().create_topic("t", {4, 5, 1000});
+    ProducerOptions options = producer_options();
+    options.batch_records = 7;
+    Producer producer("t", options);
+    for (int i = 0; i < 300; ++i) producer.send(std::to_string(i), "key-" + std::to_string(i % 10));
+    producer.flush();
+    EXPECT_EQ(producer.confirmed(), 300u);
+
+    Client client = broker_->client();
+    std::map<std::string, std::set<uint32_t>> partitions_of;
+    std::map<std::string, std::vector<int>> values;
+    for (uint32_t p = 0; p < 4; ++p) {
+        for (const Record& record : read_partition(client, "t", p)) {
+            partitions_of[record.key].insert(p);
+            values[record.key].push_back(std::stoi(record.value));
+        }
+    }
+    ASSERT_EQ(values.size(), 10u);
+    std::set<uint32_t> used;
+    for (const auto& [key, numbers] : values) {
+        EXPECT_EQ(partitions_of[key].size(), 1u) << key;
+        used.merge(partitions_of[key]);
+        ASSERT_EQ(numbers.size(), 30u) << key;
+        for (size_t i = 1; i < numbers.size(); ++i) EXPECT_EQ(numbers[i], numbers[i - 1] + 10) << key;
+    }
+    EXPECT_GT(used.size(), 1u);
+}
+
+TEST_F(ProducerTest, WithoutKeysPartitionsFillEvenly) {
+    broker_->client().create_topic("t", {4, 5, 1000});
+    Producer producer("t", producer_options());
+    for (int i = 0; i < 100; ++i) producer.send("x");
+    producer.flush();
+    Client client = broker_->client();
+    for (uint32_t p = 0; p < 4; ++p) EXPECT_EQ(client.list_offsets("t", p).end_offset, 25u);
+}
+
+TEST_F(ProducerTest, SendsWhenABatchIsFull) {
+    Client client = broker_->client();
+    client.create_topic("t");
+    ProducerOptions options = producer_options();
+    options.batch_records = 10;
+    options.batch_bytes = 5000;
+    Producer producer("t", options);
+    for (int i = 0; i < 9; ++i) producer.send("x");
+    EXPECT_EQ(producer.confirmed(), 0u);
+    EXPECT_EQ(client.list_offsets("t", 0).end_offset, 0u);
+    producer.send("x");
+    EXPECT_EQ(producer.confirmed(), 10u);
+    EXPECT_EQ(client.list_offsets("t", 0).end_offset, 10u);
+
+    producer.send(std::string(2000, 'x'));
+    EXPECT_EQ(producer.confirmed(), 10u);
+    producer.send(std::string(3000, 'x'));  // now it is the bytes
+    EXPECT_EQ(producer.confirmed(), 12u);
+}
+
+TEST_F(ProducerTest, FlushSendsTheRestOnce) {
+    Client client = broker_->client();
+    client.create_topic("t");
+    Producer producer("t", producer_options());
+    producer.flush();
+    Record record = make_record("full record", "k");
+    record.headers = {{"h", "1"}};
+    record.timestamp_ms = 1234;
+    producer.send(record);
+    producer.flush();
+    producer.flush();
+    const std::vector<Record> all = read_partition(client, "t", 0);
+    ASSERT_EQ(all.size(), 1u);
+    EXPECT_EQ(all[0], record);
+    { Producer("t", producer_options()).send("dropped with its producer"); }
+    EXPECT_EQ(client.list_offsets("t", 0).end_offset, 1u);
 }
