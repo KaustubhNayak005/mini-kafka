@@ -1,0 +1,6 @@
+# Only what the image needs. Anything else would just slow the build down.
+*
+!CMakeLists.txt
+!src
+!client
+!cli
