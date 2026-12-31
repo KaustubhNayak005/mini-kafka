@@ -108,6 +108,25 @@ The crash tests with `kill -9` check the "broker killed" column. The "power fail
 
 Left out on purpose: replication to other machines, automatic rebalancing of consumer groups, exactly-once delivery, passwords and encryption. The broker only listens on `127.0.0.1` unless told otherwise; do not open it to a network you do not trust. It does not speak Kafka's own protocol.
 
+## Tests
+
+204 tests, all of them also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer:
+
+- every layer on its own, and everything together over real connections
+- the log cut off at every possible byte, and with every single byte damaged
+- random bytes sent to every decoder
+- the real server killed at random moments, also in the middle of retries
+- a disk that fails, fills up or loses power at the worst moment
+- clients that are slow, greedy, silent or gone
+
+```bash
+ctest --test-dir build/release --output-on-failure
+MK_CRASH_ROUNDS=500 build/release/tests/crash_test         # kill it more often
+MK_POWER_RUNS=60 build/release/tests/power_failure_test     # try more broken disks
+```
+
+GitHub Actions runs them with GCC, Clang, AddressSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer, runs the demo, and builds and tries the Docker image. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 [MIT](LICENSE)
