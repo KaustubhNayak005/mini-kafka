@@ -94,6 +94,20 @@ Every partition is a folder of segment files. A record is a length, a CRC32C che
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the reasons for it, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes every byte.
 
+## What it promises, and what it does not
+
+**At-least-once delivery.** A confirmed message reaches every consumer group, but it can arrive twice: when a producer has to repeat a request because the answer got lost, or when a consumer dies before it commits. Consumers should cope with repeats.
+
+| `--fsync` | A message is confirmed when... | Broker killed | Power failure |
+|---|---|---|---|
+| `always` (default) | it is on the disk | nothing lost | nothing lost, if the disk is honest |
+| `interval` | Linux has it; a flush follows within 200 ms | nothing lost | the last moments can be lost |
+| `never` | Linux has it | nothing lost | whatever Linux had not written can be lost |
+
+The crash tests with `kill -9` check the "broker killed" column. The "power failure" column is checked with a simulated disk. No real plug was pulled, so it still rests on `fdatasync` and the disk keeping their word.
+
+Left out on purpose: replication to other machines, automatic rebalancing of consumer groups, exactly-once delivery, passwords and encryption. The broker only listens on `127.0.0.1` unless told otherwise; do not open it to a network you do not trust. It does not speak Kafka's own protocol.
+
 ## License
 
 [MIT](LICENSE)
