@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <system_error>
@@ -88,15 +89,34 @@ void sync_dir(const std::filesystem::path& dir) {
     sync_dir(open_dir(dir));
 }
 
-void write_file_atomically(const std::filesystem::path& path, std::string_view contents) {
+namespace {
+
+template <typename Write>
+void replace_file(const std::filesystem::path& path, Write&& write) {
     const std::filesystem::path temporary = path.string() + ".tmp";
     {
         const UniqueFd fd = open_file(temporary, O_WRONLY | O_CREAT | O_TRUNC);
-        pwrite_all(fd.get(), contents, 0);
+        write(fd.get());
         sync_file(fd.get());
     }
     if (::rename(temporary.c_str(), path.c_str()) != 0) throw_errno("rename " + temporary.string());
     sync_dir(path.parent_path());
+}
+
+}  // namespace
+
+void write_file_atomically(const std::filesystem::path& path, std::string_view contents) {
+    replace_file(path, [&](int fd) { pwrite_all(fd, contents, 0); });
+}
+
+void write_file_atomically(const std::filesystem::path& path, const FileSlice& contents) {
+    constexpr uint64_t kPiece = 1024 * 1024;  // it may be far too large for memory
+    replace_file(path, [&](int fd) {
+        for (uint64_t done = 0; done < contents.length; done += kPiece) {
+            const uint64_t size = std::min(kPiece, contents.length - done);
+            pwrite_all(fd, read_slice({nullptr, contents.fd, contents.position + done, size}), done);
+        }
+    });
 }
 
 int64_t now_ms() {

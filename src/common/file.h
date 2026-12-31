@@ -65,6 +65,7 @@ void sync_dir(const UniqueFd& dir);
 
 // Replaces a file so that a crash leaves either the old or the new contents.
 void write_file_atomically(const std::filesystem::path& path, std::string_view contents);
+void write_file_atomically(const std::filesystem::path& path, const FileSlice& contents);
 
 int64_t now_ms();
 

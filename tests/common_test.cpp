@@ -89,6 +89,18 @@ TEST(File, AtomicWriteReplacesTheWholeFile) {
     EXPECT_FALSE(std::filesystem::exists(dir.path() / "state.tmp"));
 }
 
+TEST(File, CopiesPartOfAFileInPieces) {
+    const TempDir dir;
+    std::string contents(5'000'000, '\0');
+    for (size_t i = 0; i < contents.size(); ++i) contents[i] = static_cast<char>(i * i >> 7);
+    write_file(dir.path() / "from", contents);
+    const UniqueFd from = open_file(dir.path() / "from", O_RDONLY);
+    for (const uint64_t size : {0u, 10u, 1u << 20, 4'000'000u}) {
+        write_file_atomically(dir.path() / "to", FileSlice{nullptr, from.get(), 777, size});
+        EXPECT_TRUE(read_file(dir.path() / "to") == contents.substr(777, size)) << size;
+    }
+}
+
 TEST(File, UniqueFdMovesOwnership) {
     const TempDir dir;
     UniqueFd a = open_file(dir.path() / "f", O_RDWR | O_CREAT);

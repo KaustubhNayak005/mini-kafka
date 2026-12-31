@@ -122,7 +122,7 @@ std::shared_ptr<Segment> Segment::recover(const std::filesystem::path& dir, uint
             // copy, because the records behind it may still be wanted.
             const FileSlice tail{nullptr, segment->log_fd_.get(), segment->size_, segment->truncated_bytes_};
             segment->damaged_copy_ = dir / (file_stem(base_offset) + ".damaged");
-            write_file_atomically(segment->damaged_copy_, read_slice(tail));
+            write_file_atomically(segment->damaged_copy_, tail);
         }
         if (::ftruncate(segment->log_fd_.get(), static_cast<off_t>(segment->size_)) != 0) throw_errno("truncate");
     }
