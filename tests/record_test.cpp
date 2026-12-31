@@ -51,6 +51,19 @@ TEST(Record, EncodingAppendsToWhatIsThere) {
     EXPECT_EQ(decode_record(std::string_view(out).substr(6)), sample());
 }
 
+TEST(Record, RefusedRecordsLeaveWhatIsThereAlone) {
+    Record long_name = make_record("v");
+    long_name.headers = {{std::string(70'000, 'n'), "x"}};
+    Record many_headers = make_record("v");
+    many_headers.headers.resize(70'000);
+    Record too_large = make_record(std::string(65 * 1024 * 1024, 'v'));
+    for (const Record* record : {&long_name, &many_headers, &too_large}) {
+        std::string out = "before";
+        EXPECT_NE(error_of([&] { encode_record(out, *record); }), ErrorCode::kNone);
+        EXPECT_EQ(out, "before");
+    }
+}
+
 TEST(Record, EveryPossibleCutIsIncomplete) {
     const std::string bytes = encoded(sample());
     for (size_t size = 0; size < bytes.size(); ++size) {

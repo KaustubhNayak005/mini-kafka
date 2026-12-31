@@ -18,6 +18,11 @@ void encode_record(std::string& out, const Record& record) {
     if (record.headers.size() > std::numeric_limits<uint16_t>::max()) {
         throw Error(ErrorCode::kInvalidArgument, "too many headers");
     }
+    for (const Header& header : record.headers) {
+        if (header.name.size() > std::numeric_limits<uint16_t>::max()) {
+            throw Error(ErrorCode::kInvalidArgument, "header name is too long");
+        }
+    }
 
     const size_t start = out.size();
     ByteWriter w(std::move(out));
