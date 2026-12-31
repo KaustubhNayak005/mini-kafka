@@ -263,3 +263,78 @@ TEST_F(ClientTest, ALongPollMayTakeLongerThanTheRequestTimeout) {
     EXPECT_TRUE(client.fetch(request).partitions.at(0).records.empty());
     EXPECT_GE(std::chrono::steady_clock::now() - start, 1500ms);
 }
+
+TEST(ClientErrors, NobodyListening) {
+    ClientOptions options;
+    options.port = unused_port();
+    Client client(options);
+    EXPECT_THAT(connection_error_of([&] { client.ping(); }), testing::HasSubstr("Connection refused"));
+}
+
+// Whatever a broken broker sends, the client reports it, and the next call
+// starts afresh on a new connection.
+TEST(ClientErrors, NonsenseAnswersAreReportedAndDoNotPoisonTheNextCall) {
+    const auto good = [](uint32_t id) { return protocol::response_frame(id, protocol::Empty{}); };
+    const std::vector<std::pair<std::string, FakeBroker::Script>> cases{
+        {"text", [](const auto&, auto&) { return std::string("HTTP/1.1 400 Bad Request\r\n\r\n"); }},
+        {"tiny frame", [](const auto&, auto&) { return std::string("\x02\0\0\0ab", 6); }},
+        {"wrong id", [&](const auto& h, auto&) { return good(h.correlation_id + 1); }},
+        {"trailing bytes",
+         [](const auto& h, auto&) { return protocol::response_frame(h.correlation_id, protocol::ProduceResponse{5}); }},
+        {"error without its text",
+         [](const auto& h, auto&) {
+             ByteWriter w;
+             w.num<uint32_t>(0);
+             protocol::ResponseHeader{h.correlation_id, ErrorCode::kInternal}.encode(w);
+             protocol::finish_frame(w);
+             return w.take();
+         }},
+        {"hang up", [](const auto&, auto&) { return kHangUp; }},
+    };
+    for (const auto& [name, bad] : cases) {
+        SCOPED_TRACE(name);
+        std::atomic<int> requests{0};
+        const FakeBroker broker([&, script = bad](const protocol::RequestHeader& h, ByteReader& r) {
+            return ++requests == 1 ? script(h, r) : good(h.correlation_id);
+        });
+        Client client(broker.client_options());
+        EXPECT_NE(connection_error_of([&] { client.ping(); }), "<no connection error>");
+        EXPECT_NO_THROW(client.ping());
+        EXPECT_EQ(requests, 2);
+    }
+}
+
+TEST(ClientErrors, AnswerThatStopsHalfWay) {
+    const FakeBroker broker([](const protocol::RequestHeader& h, ByteReader&) {
+        // Promises more than it sends. Only the time limit can end this.
+        return protocol::response_frame(h.correlation_id, protocol::ProduceResponse{5}).substr(0, 9);
+    });
+    ClientOptions options = broker.client_options();
+    options.request_timeout = 100ms;
+    Client client(options);
+    EXPECT_EQ(connection_error_of([&] { client.ping(); }), "no answer in time");
+}
+
+TEST(ClientErrors, BrokerThatNeverAnswers) {
+    const FakeBroker broker([](const auto&, auto&) { return kSilence; });
+    ClientOptions options = broker.client_options();
+    options.request_timeout = 100ms;
+    Client client(options);
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(connection_error_of([&] { client.ping(); }), "no answer in time");
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 100ms);
+}
+
+TEST(ClientErrors, LateAnswerIsNotTakenForTheNextOne) {
+    std::atomic<int> requests{0};
+    const FakeBroker broker([&](const protocol::RequestHeader& h, ByteReader&) {
+        if (++requests == 1) std::this_thread::sleep_for(200ms);
+        return protocol::response_frame(h.correlation_id, protocol::ProduceResponse{static_cast<uint64_t>(requests)});
+    });
+    ClientOptions options = broker.client_options();
+    options.request_timeout = 50ms;
+    Client impatient(options);
+    EXPECT_EQ(connection_error_of([&] { impatient.produce("t", 0, {}); }), "no answer in time");
+    std::this_thread::sleep_for(250ms);
+    EXPECT_EQ(impatient.produce("t", 0, {}), 2u);
+}
