@@ -1,0 +1,29 @@
+cmake_minimum_required(VERSION 3.22)
+project(mini_kafka VERSION 1.0.0 LANGUAGES CXX)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "mini-kafka uses epoll and sendfile, so it only builds on Linux (WSL2 works).")
+endif()
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(MK_WERROR "Treat compiler warnings as errors" OFF)
+
+add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor -Woverloaded-virtual)
+if(MK_WERROR)
+  add_compile_options(-Werror)
+endif()
+
+find_package(Threads REQUIRED)
+
+add_library(mk_storage STATIC
+  src/common/error.cpp)
+target_include_directories(mk_storage PUBLIC src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(mk_storage PUBLIC Threads::Threads)
