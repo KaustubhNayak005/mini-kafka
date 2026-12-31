@@ -78,7 +78,9 @@ Earlier segments are not scanned. A segment is flushed to disk completely before
 
 If complete, valid records follow the bad one, this was not an interrupted write but damage in the middle. The part that is cut off is then kept in a `.damaged` file, because someone may want to rescue it, and the broker prints a warning that names the file.
 
-If a write fails while the broker is running, for example because the disk is full, the file is cut back to its previous size and the producer gets an error. The log stays usable.
+If a write fails while the broker is running, for example because the disk is full, the file is cut back to its previous size and the producer gets an error. The log stays usable. Should even the cutting back fail, half a batch is stuck in the file. The partition then refuses writes until the broker is restarted and recovery has cleaned up.
+
+**File names have to be saved too.** Creating or deleting a file changes its folder, and a folder has its own fsync. A new segment is only used once its name is on the disk. Old segments are deleted one at a time, oldest first, with the folder flushed after each one, so that a power failure cannot bring back an older segment without the one that follows it.
 
 ### What the fsync settings promise
 
@@ -94,7 +96,7 @@ If a write fails while the broker is running, for example because the disk is fu
 
 Killing only the broker loses nothing in any mode, because the data is already in the kernel's memory, which survives the process.
 
-**A failed fsync is final.** After an error, Linux may drop the data and report success the next time. Trying again could therefore confirm messages that are gone. The partition refuses writes until the broker is restarted, and recovery finds out what is really on the disk.
+**A failed fsync is final.** After an error, Linux may drop the data and report success the next time. Trying again could therefore confirm messages that are gone. The partition refuses writes until the broker is restarted, and recovery finds out what is really on the disk. Linux also reports such an error only once per open file. If two threads flush the same file at the same moment, only one of them hears about it, so each of them checks afterwards whether the other one failed.
 
 ### Group commit
 
