@@ -218,3 +218,121 @@ TEST_F(EndToEnd, WaitingConsumerGetsANewMessageWithoutDelay) {
     EXPECT_LT(Clock::now() - start, 10s);  // far less than max_wait; generous for slow machines
     later.join();
 }
+
+TEST_F(EndToEnd, FailingMessageIsRetriedThenDeadLetteredInOrder) {
+    create_topic("t", 2, 3);
+    std::vector<Record> records{make_record("before"), make_record("bad", "key"), make_record("after")};
+    records[1].headers = {{"mine", "kept"}};
+    records[1].timestamp_ms = 4321;
+    broker_->client().produce("t", 1, records);
+
+    Consumer consumer(group("t"));
+    std::atomic<bool> stop{false};
+    Values handled;
+    consumer.run(
+        [&](const Message& m) {
+            handled.push_back(m.record.value);
+            if (m.record.value == "bad") throw std::runtime_error("cannot parse");
+            stop = m.record.value == "after";
+        },
+        stop);
+    // Three attempts, and nothing overtakes the message while it is retried.
+    EXPECT_EQ(handled, (Values{"before", "bad", "bad", "bad", "after"}));
+    EXPECT_EQ(consumer.stats().processed, 2u);
+    EXPECT_EQ(consumer.stats().failed, 3u);
+    EXPECT_EQ(consumer.stats().dead_lettered, 1u);
+    EXPECT_EQ(broker_->client().describe_group("group", "t").partitions.at(1).lag(), 0u);
+
+    Consumer undertaker(group("t.dlq"));
+    const std::vector<Message> dead = take(undertaker, 1);
+    ASSERT_EQ(dead.size(), 1u);
+    const Record& record = dead[0].record;
+    EXPECT_EQ(record.value, "bad");
+    EXPECT_EQ(record.key, "key");
+    EXPECT_EQ(record.timestamp_ms, 4321);
+    EXPECT_EQ(header(record, "mine"), "kept");
+    EXPECT_EQ(header(record, "x-original-topic"), "t");
+    EXPECT_EQ(header(record, "x-original-partition"), "1");
+    EXPECT_EQ(header(record, "x-original-offset"), "1");
+    EXPECT_EQ(header(record, "x-group"), "group");
+    EXPECT_EQ(header(record, "x-attempts"), "3");
+    EXPECT_EQ(header(record, "x-error"), "cannot parse");
+}
+
+TEST_F(EndToEnd, MessageThatRecoversIsNotDeadLettered) {
+    create_topic("t", 1, 3);
+    produce("t", 0, {"flaky", "next"});
+    Consumer consumer(group("t"));
+    std::atomic<bool> stop{false};
+    int tries = 0;
+    consumer.run(
+        [&](const Message& m) {
+            if (m.record.value == "flaky" && ++tries < 3) throw 42;  // not even an exception object
+            stop = m.record.value == "next";
+        },
+        stop);
+    EXPECT_EQ(tries, 3);
+    EXPECT_EQ(consumer.stats().processed, 2u);
+    EXPECT_EQ(consumer.stats().dead_lettered, 0u);
+    EXPECT_EQ(broker_->client().list_topics().size(), 1u);
+}
+
+TEST_F(EndToEnd, OneFailingPartitionDoesNotHoldUpTheOthers) {
+    create_topic("t", 3, 0, 60'000);  // retry for ever, after a minute
+    produce("t", 0, {"bad", "stuck behind it"});
+    produce("t", 1, numbers(0, 50));
+    produce("t", 2, numbers(50, 100));
+    Consumer consumer(group("t"));
+    std::atomic<bool> stop{false};
+    std::set<std::string> handled;
+    const auto start = Clock::now();
+    consumer.run(
+        [&](const Message& m) {
+            if (m.record.value == "bad") throw std::runtime_error("no");
+            handled.insert(m.record.value);
+            stop = handled.size() == 100;
+        },
+        stop);
+    EXPECT_LT(Clock::now() - start, 30s);  // did not wait for the retry
+    EXPECT_FALSE(handled.contains("stuck behind it"));
+    EXPECT_EQ(consumer.stats().failed, 1u);
+}
+
+TEST_F(EndToEnd, FailuresAreRememberedAcrossARestart) {
+    create_topic("t", 1, 3);
+    produce("t", 0, {"bad", "good"});
+    for (uint32_t attempt = 1; attempt <= 3; ++attempt) {
+        Consumer consumer(group("t"));
+        const std::vector<Message> messages = take(consumer, 1);
+        ASSERT_EQ(messages.front().record.value, "bad");
+        const protocol::NackResponse result = consumer.nack(messages.front(), "no");
+        EXPECT_EQ(result.attempts, attempt);
+        EXPECT_EQ(result.dead_lettered, attempt == 3);
+        if (result.dead_lettered) {
+            EXPECT_EQ(result.dead_letter_topic, "t.dlq");
+            EXPECT_EQ(values_of(take(consumer, 1)), Values{"good"});
+        }
+        broker_.reset();
+        start_broker();
+    }
+}
+
+TEST_F(EndToEnd, PollRespectsThePauseAfterAFailure) {
+    create_topic("t", 1, 5, 300);
+    produce("t", 0, {"bad"});
+    ConsumerOptions options = group("t");
+    options.max_wait = 20s;
+    Consumer consumer(options);
+    const std::vector<Message> messages = consumer.poll();
+    EXPECT_EQ(consumer.nack(messages.at(0), "no").retry_after_ms, 300u);
+    const auto start = Clock::now();
+    EXPECT_EQ(consumer.poll().at(0).record.value, "bad");
+    EXPECT_GE(Clock::now() - start, 295ms);
+    EXPECT_LT(Clock::now() - start, 15s);  // and not only after max_wait
+
+    options.max_wait = 20ms;
+    options.group = "impatient";
+    Consumer impatient(options);
+    impatient.nack(impatient.poll().at(0), "no");
+    EXPECT_TRUE(impatient.poll().empty());
+}
