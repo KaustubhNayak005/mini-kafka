@@ -1,5 +1,6 @@
 // minikafka: talk to a broker from the command line.
 
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <time.h>
@@ -29,6 +30,7 @@
 #include "client/consumer.h"
 #include "client/producer.h"
 #include "common/file.h"
+#include "storage/segment.h"
 
 namespace {
 
@@ -69,6 +71,9 @@ Usage: minikafka [--host HOST] [--port PORT] COMMAND
   group seek GROUP TOPIC PARTITION OFFSET
                                 Make a group continue at OFFSET (stop its
                                 consumers first)
+
+  inspect FILE.log              Check a segment file and print its messages,
+                                without a broker
 
 HOST defaults to 127.0.0.1 and PORT to 9092.
 Exit status: 0 = fine, 1 = something failed, 2 = the command was wrong.
@@ -522,6 +527,31 @@ int group_seek(client::Client& broker, const std::string& group, const std::stri
     return 0;
 }
 
+int inspect(const std::string& path) {
+    const UniqueFd file = open_file(path, O_RDONLY);
+    const uint64_t size = file_size(file.get());
+    RecordScanner scanner(file.get(), 0, size);
+    uint64_t count = 0;
+    std::optional<uint64_t> expected;
+    while (scanner.next()) {
+        if (expected && scanner.offset() != *expected) {
+            flush_output();
+            std::cerr << "out of sequence at byte " << scanner.position() << ": offset " << scanner.offset()
+                      << " follows " << *expected - 1 << '\n';
+            return 1;
+        }
+        std::cout << "byte=" << scanner.position() << " " << details(decode_record(scanner.bytes())) << '\n';
+        expected = scanner.offset() + 1;
+        ++count;
+    }
+    std::cout << count << (count == 1 ? " good message, " : " good messages, ") << size << " bytes\n";
+    flush_output();
+    if (scanner.status() == RecordStatus::kOk) return 0;
+    std::cerr << (scanner.status() == RecordStatus::kIncomplete ? "cut off" : "damaged") << " at byte "
+              << scanner.position() << "; " << size - scanner.position() << " bytes from there on are not readable\n";
+    return 1;
+}
+
 int run(int argc, char** argv) {
     const Arguments arguments(argc, argv);
     if (arguments.has("--help")) {
@@ -568,6 +598,7 @@ int run(int argc, char** argv) {
         return group_seek(broker, words[2], words[3], parse_number<uint32_t>(words[4], "PARTITION"),
                           parse_number<uint64_t>(words[5], "OFFSET"));
     }
+    if (is({"inspect"}, 1)) return inspect(words[1]);
     throw UsageError("unknown command '" + words.front() + (words.size() > 1 ? " " + words[1] : "") + "'");
 }
 
