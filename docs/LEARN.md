@@ -393,7 +393,7 @@ Read in this order. Each file only needs the ones before it. The tests next to t
 | 10 | `src/broker/offset_store.cpp`, `group_coordinator.cpp` | who is where; retries | `group_coordinator_test.cpp` |
 | 11 | `src/broker/broker.cpp` | everything put together | `broker_test.cpp` |
 | 12 | `client/producer.cpp`, `client/consumer.cpp` | the other side | `client_test.cpp` |
-| 13 | `tests/crash_test.cpp` | how to prove a promise | |
+| 13 | `tests/crash_test.cpp`, `tests/power_failure_test.cpp` | how to prove a promise | |
 
 **A good exercise:** choose one function, such as `check_record`. Read its test, delete the function's body, and write it again yourself until the tests pass. You will remember it far better than after reading it five times. `git restore <file>` brings the original back.
 
@@ -405,7 +405,7 @@ Cover the answers and try first.
 A frame arrives, a worker decodes it, the partition gives the records their offsets and writes them to the end of the active file, waits for fsync if asked to, and the answer goes out.
 
 **How do you know that no confirmed message is lost?**
-The answer is sent only after the write, and in the safe mode after the fsync. Recovery only removes records that are incomplete or damaged. A test kills the real server at random moments and checks every confirmed message. It proves this for a crashed process, not for a power failure.
+The answer is sent only after the write, and in the safe mode after the fsync. Recovery only removes records that are incomplete or damaged. A test kills the real server at random moments and checks every confirmed message. Another test simulates power failures: it builds the disks that one could leave behind and starts the log on each.
 
 **Why must a consumer not see a message before it is on the disk?**
 It could act on it. After a power failure the message would be gone, and a different one would get the same offset.
