@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push makes the running checks for the same branch pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC, release
+            cxx: g++
+            build_type: Release
+            demo: true
+          - name: Clang, release
+            cxx: clang++
+            build_type: Release
+          - name: Memory errors (ASan + UBSan)
+            cxx: g++
+            build_type: Debug
+            sanitize: address,undefined
+          - name: Data races (TSan)
+            cxx: g++
+            build_type: RelWithDebInfo
+            sanitize: thread
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DMK_SANITIZE=${{ matrix.sanitize }}
+          -DMK_WERROR=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4 --timeout 300
+
+      - name: Demo
+        if: matrix.demo
+        run: bash scripts/demo.sh build
+
+  format:
+    name: Formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install clang-format==19.1.7
+      - run: bash scripts/format.sh --check
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: docker build --tag mini-kafka .
+
+      - name: Start and wait until healthy
+        run: |
+          docker run --detach --name broker mini-kafka
+          for _ in $(seq 60); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' broker)
+            [ "$status" = healthy ] && exit 0
+            sleep 1
+          done
+          echo "the container is '$status', not healthy"
+          docker logs broker
+          exit 1
+
+      - name: Send and read a message, also after a restart
+        run: |
+          docker exec broker minikafka ping
+          docker exec broker minikafka topic create smoke
+          echo "hello from CI" | docker exec --interactive broker minikafka produce smoke
+          docker exec broker minikafka consume smoke --from-beginning --max-messages 1 | grep "hello from CI"
+
+          docker stop broker
+          code=$(docker inspect --format '{{.State.ExitCode}}' broker)
+          [ "$code" = 0 ] || { echo "stopped with exit code $code"; docker logs broker; exit 1; }
+
+          docker start broker
+          for _ in $(seq 30); do docker exec broker minikafka ping && break; sleep 1; done
+          docker exec broker minikafka consume smoke --from-beginning --max-messages 1 | grep "hello from CI"
+
+      - name: Runs without root
+        run: test "$(docker exec broker id -u)" = 10001
