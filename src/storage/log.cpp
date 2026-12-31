@@ -252,7 +252,12 @@ size_t Log::enforce_retention(int64_t now) {
         }
     }
     // Readers holding a slice keep the file open until they are done with it.
-    for (const auto& segment : expired) segment->remove_files();
+    for (const auto& segment : expired) {
+        segment->remove_files();
+        // One after the other: if a power cut brought an older file back but not
+        // the one after it, the log would have a hole.
+        sync_dir(dir_);
+    }
     return expired.size();
 }
 

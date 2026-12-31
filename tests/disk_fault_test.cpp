@@ -237,3 +237,25 @@ TEST_F(DiskFault, RecoveryAlsoSavesTheFolder) {
     const Log log(dir_.path(), options(FsyncMode::kAlways));
     EXPECT_THAT(saved, testing::Contains(fs::canonical(dir_.path()).string()));
 }
+
+// If the second file were gone after a power cut but the first one back, the
+// log would have a hole.
+TEST_F(DiskFault, OldSegmentsAreDeletedOneByOne) {
+    LogOptions keep_little = options(FsyncMode::kNever);
+    keep_little.retention_bytes = 1;
+    Log log(dir_.path(), keep_little);
+    for (int i = 0; i < 40; ++i) append(log, 100);
+    std::string events;
+    on_unlink = [&](const std::string& path) {
+        if (path.ends_with(".log")) events += 'd';
+    };
+    on_fsync = [&](int) -> std::optional<int> {
+        events += 's';
+        return std::nullopt;
+    };
+    const size_t deleted = log.enforce_retention(now_ms());
+    ASSERT_GT(deleted, 2u);
+    std::string expected;
+    for (size_t i = 0; i < deleted; ++i) expected += "ds";
+    EXPECT_EQ(events, expected);
+}
