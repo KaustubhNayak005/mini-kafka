@@ -215,3 +215,31 @@ TEST_F(ServerTest, SlowReaderGetsEverythingAndDoesNotBlockOthers) {
     EXPECT_EQ(other.ask("hello"), "echo:hello");
     for (int i = 0; i < 40; ++i) ASSERT_EQ(slow.receive().size(), contents_.size() + 7);
 }
+
+TEST_F(ServerTest, OversizedFrameIsCutOffAtOnce) {
+    ServerOptions options;
+    options.max_frame_bytes = 1000;
+    Server& server = start(options);
+    Peer peer(server.port());
+    EXPECT_EQ(peer.ask(std::string(995, 'x')).size(), 1000u);
+    ByteWriter w;
+    w.num<uint32_t>(1001);
+    peer.send(w.view());
+    EXPECT_EQ(peer.receive(), "<closed>");
+    EXPECT_EQ(Peer(server.port()).ask("still here"), "echo:still here");
+}
+
+TEST_F(ServerTest, HandlerCanHangUpAfterAnswering) {
+    Peer peer(start().port());
+    EXPECT_EQ(peer.ask("bye"), "echo:bye");
+    EXPECT_EQ(peer.receive(), "<closed>");
+}
+
+TEST_F(ServerTest, AnswersAClientThatHasFinishedSending) {
+    Peer peer(start().port());
+    peer.send(frame_of("slow") + frame_of("two") + "\x05");  // ends with half a frame
+    peer.finish_sending();
+    EXPECT_EQ(peer.receive(), "echo:slow");
+    EXPECT_EQ(peer.receive(), "echo:two");
+    EXPECT_EQ(peer.receive(), "<closed>");
+}
