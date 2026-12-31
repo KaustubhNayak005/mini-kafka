@@ -148,8 +148,12 @@ void Log::sync_through(uint64_t offset) {
         failed_ = true;
         throw;
     }
-    synced_offset_.store(end.offset, std::memory_order_release);
     std::lock_guard lock(mutex_);
+    // Linux reports a failed write once per open file. If a new segment was
+    // started meanwhile, seal() flushed the same file and may have been told
+    // about our failure instead of us.
+    throw_if_failed_locked();
+    synced_offset_.store(end.offset, std::memory_order_release);
     set_readable_locked(end);
 }
 

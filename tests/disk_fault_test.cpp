@@ -1,0 +1,162 @@
+// What happens when the disk itself fails. These tests replace a few system
+// calls with versions that fail on request, which works for a whole program
+// only. That is why they are not part of log_test.
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <functional>
+#include <optional>
+#include <thread>
+
+#include "storage/log.h"
+#include "test_util.h"
+
+using namespace mk;
+using namespace mk::test;
+namespace fs = std::filesystem;
+
+namespace {
+
+// A hook gets the call first. It returns a result, or nothing to let the real
+// call go ahead.
+std::function<std::optional<int>(int fd)> on_fdatasync;
+std::function<std::optional<int>(int fd)> on_fsync;
+std::function<std::optional<ssize_t>(int fd, const void* data, size_t size, off_t position)> on_pwrite;
+std::function<std::optional<int>(int fd)> on_ftruncate;
+std::function<void(const std::string& path)> on_unlink;
+
+template <typename F>
+F real(const char* name) {
+    return reinterpret_cast<F>(::dlsym(RTLD_NEXT, name));
+}
+
+int fail(int code) {
+    errno = code;
+    return -1;
+}
+
+std::string path_of(int fd) {
+    std::error_code ignored;
+    return fs::read_symlink("/proc/self/fd/" + std::to_string(fd), ignored).string();
+}
+
+}  // namespace
+
+extern "C" int fdatasync(int fd) {
+    static const auto next = real<int (*)(int)>("fdatasync");
+    if (on_fdatasync) {
+        if (const auto result = on_fdatasync(fd)) return *result;
+    }
+    return next(fd);
+}
+
+extern "C" int fsync(int fd) {
+    static const auto next = real<int (*)(int)>("fsync");
+    if (on_fsync) {
+        if (const auto result = on_fsync(fd)) return *result;
+    }
+    return next(fd);
+}
+
+extern "C" ssize_t pwrite(int fd, const void* data, size_t size, off_t position) {
+    static const auto next = real<ssize_t (*)(int, const void*, size_t, off_t)>("pwrite");
+    if (on_pwrite) {
+        if (const auto result = on_pwrite(fd, data, size, position)) return *result;
+    }
+    return next(fd, data, size, position);
+}
+
+extern "C" int ftruncate(int fd, off_t size) noexcept {
+    static const auto next = real<int (*)(int, off_t)>("ftruncate");
+    if (on_ftruncate) {
+        if (const auto result = on_ftruncate(fd)) return *result;
+    }
+    return next(fd, size);
+}
+
+extern "C" int unlink(const char* path) noexcept {
+    static const auto next = real<int (*)(const char*)>("unlink");
+    if (on_unlink) on_unlink(path);
+    return next(path);
+}
+
+namespace {
+
+thread_local bool t_starts_new_segment = false;
+
+class DiskFault : public testing::Test {
+protected:
+    ~DiskFault() override { work_again(); }
+
+    static void work_again() {
+        on_fdatasync = nullptr;
+        on_fsync = nullptr;
+        on_pwrite = nullptr;
+        on_ftruncate = nullptr;
+        on_unlink = nullptr;
+    }
+
+    static LogOptions options(FsyncMode fsync, uint64_t segment_bytes = 1000) {
+        LogOptions options;
+        options.fsync = fsync;
+        options.segment_bytes = segment_bytes;
+        options.index_interval_bytes = 100;
+        return options;
+    }
+
+    static uint64_t append(Log& log, size_t size) {
+        std::vector<Record> one{make_record(std::string(size, 'x'))};
+        return log.append(one);
+    }
+
+    static size_t count(const Log& log) {
+        size_t records = 0;
+        for (uint64_t at = log.start_offset(); at < log.end_offset(); ++records) at = log.read_one(at).offset + 1;
+        return records;
+    }
+
+    TempDir dir_;
+};
+
+}  // namespace
+
+// Linux reports a failed write only once per open file. If two threads flush
+// the same file at the same time, one of them hears "fine". It must not believe
+// that when the other one was told the truth.
+TEST_F(DiskFault, AFailedFlushIsNotMissedWhenASegmentEndsAtTheSameTime) {
+    Log log(dir_.path(), options(FsyncMode::kAlways));
+    append(log, 300);
+
+    std::atomic<int> inside{0};
+    std::atomic<bool> reported{false};
+    on_fdatasync = [&](int) -> std::optional<int> {
+        ++inside;
+        eventually([&] { return inside >= 2; });
+        if (t_starts_new_segment) {
+            reported = true;
+            return fail(EIO);
+        }
+        eventually([&] { return reported.load(); });
+        return 0;
+    };
+    ErrorCode first = ErrorCode::kNone;
+    ErrorCode second = ErrorCode::kNone;
+    std::thread flushing([&] { first = error_of([&] { append(log, 300); }); });
+    ASSERT_TRUE(eventually([&] { return inside == 1; }));
+    std::thread rolling([&] {
+        t_starts_new_segment = true;
+        second = error_of([&] { append(log, 900); });
+    });
+    flushing.join();
+    rolling.join();
+
+    EXPECT_EQ(first, ErrorCode::kStorage);
+    EXPECT_EQ(second, ErrorCode::kStorage);
+    EXPECT_EQ(log.end_offset(), 1u) << "nobody may read what was never saved";
+}
