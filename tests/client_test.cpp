@@ -11,6 +11,7 @@
 #include <mutex>
 #include <set>
 
+#include "client/consumer.h"
 #include "client/producer.h"
 #include "test_broker.h"
 
@@ -529,4 +530,134 @@ TEST(ProducerErrors, LostAnswerIsRetriedAndCountedOnce) {
     std::lock_guard lock(mutex);
     ASSERT_EQ(batches.size(), 2u);
     EXPECT_EQ(batches[0], batches[1]);
+}
+
+namespace {
+
+ConsumerOptions fake_group(const FakeBroker& broker) {
+    ConsumerOptions options;
+    options.client = broker.client_options();
+    options.group = "g";
+    options.topic = "t";
+    options.max_wait = 20ms;
+    options.rejoin_timeout = 5s;
+    return options;
+}
+
+}  // namespace
+
+// If the connection breaks during a nack, the consumer must find out whether
+// that failure was counted. Otherwise one failure could use up two attempts.
+TEST(ConsumerErrors, NackThatLostItsAnswerIsCountedOnce) {
+    for (const bool counted : {true, false}) {
+        SCOPED_TRACE(counted ? "the broker counted it" : "the broker never saw it");
+        std::atomic<int> joins{0};
+        std::atomic<int> nacks{0};
+        const FakeBroker broker([&](const protocol::RequestHeader& h, ByteReader&) {
+            if (h.api == protocol::Api::kJoinGroup) {
+                const uint32_t attempts = ++joins == 2 && counted ? 2 : 1;
+                return joined_frame(h.correlation_id, 5, attempts);
+            }
+            if (h.api == protocol::Api::kFetch) return fetch_frame(h.correlation_id, 0, 6, encoded(5, "bad"));
+            if (++nacks == 1) return kHangUp;
+            protocol::NackResponse response;
+            response.attempts = 2;
+            return protocol::response_frame(h.correlation_id, response);
+        });
+        Consumer consumer(fake_group(broker));
+        const std::vector<Message> messages = consumer.poll();
+        ASSERT_EQ(messages.size(), 1u);
+        const protocol::NackResponse result = consumer.nack(messages[0], "failed");
+        EXPECT_EQ(result.attempts, 2u);
+        EXPECT_FALSE(result.dead_lettered);
+        EXPECT_EQ(nacks, counted ? 1 : 2);
+        EXPECT_EQ(consumer.stats().failed, 1u);
+        EXPECT_EQ(consumer.poll().at(0).record.offset, 5u);
+    }
+}
+
+TEST(ConsumerErrors, NackThatDeadLetteredBeforeTheConnectionBroke) {
+    std::atomic<int> joins{0};
+    std::atomic<int> nacks{0};
+    const FakeBroker broker([&](const protocol::RequestHeader& h, ByteReader&) {
+        if (h.api == protocol::Api::kJoinGroup) return joined_frame(h.correlation_id, ++joins == 1 ? 5 : 6, 0);
+        if (h.api == protocol::Api::kFetch) return fetch_frame(h.correlation_id, 0, 6, encoded(5, "bad"));
+        ++nacks;
+        return kHangUp;
+    });
+    Consumer consumer(fake_group(broker));
+    const protocol::NackResponse result = consumer.nack(consumer.poll().at(0), "failed");
+    EXPECT_TRUE(result.dead_lettered);
+    EXPECT_EQ(result.dead_letter_topic, "t.dlq");
+    EXPECT_EQ(nacks, 1);
+    EXPECT_EQ(consumer.stats().dead_lettered, 1u);
+}
+
+TEST(ConsumerErrors, CommitThatLostItsAnswerIsRepeatedOnlyIfNeeded) {
+    for (const bool saved : {true, false}) {
+        SCOPED_TRACE(saved ? "the broker saved it" : "the broker never saw it");
+        std::atomic<int> joins{0};
+        std::atomic<int> commits{0};
+        const FakeBroker broker([&](const protocol::RequestHeader& h, ByteReader& r) {
+            if (h.api == protocol::Api::kJoinGroup)
+                return joined_frame(h.correlation_id, ++joins == 2 && saved ? 1 : 0, 0);
+            if (h.api == protocol::Api::kFetch) {
+                const uint64_t offset = protocol::FetchRequest::decode(r).positions.at(0).offset;
+                return fetch_frame(h.correlation_id, 0, 2, encoded(offset, "m"));
+            }
+            return ++commits == 1 ? kHangUp : protocol::response_frame(h.correlation_id, protocol::Empty{});
+        });
+        Consumer consumer(fake_group(broker));
+        consumer.commit(consumer.poll().at(0));
+        EXPECT_EQ(commits, saved ? 1 : 2);
+        EXPECT_EQ(consumer.poll().at(0).record.offset, 1u);
+    }
+}
+
+TEST(ConsumerErrors, GoodMessagesBeforeADamagedOneStillArrive) {
+    std::string damaged = encoded(1, "two");
+    damaged[damaged.size() - 3] ^= 1;
+    const FakeBroker broker([&](const protocol::RequestHeader& h, ByteReader& r) {
+        if (h.api == protocol::Api::kJoinGroup) return joined_frame(h.correlation_id, 0, 0);
+        const uint64_t offset = protocol::FetchRequest::decode(r).positions.at(0).offset;
+        return fetch_frame(h.correlation_id, 0, 2, offset == 0 ? encoded(0, "one") + damaged : damaged);
+    });
+    Consumer consumer(fake_group(broker));
+    EXPECT_EQ(consumer.poll().at(0).record.value, "one");
+    try {
+        consumer.poll();
+        FAIL() << "expected an error";
+    } catch (const Error& e) {
+        EXPECT_EQ(e.code(), ErrorCode::kCorruptData);
+        EXPECT_THAT(e.what(), testing::HasSubstr("partition 0 at offset 1"));
+    }
+}
+
+TEST(ConsumerErrors, GivesUpAfterTheRejoinTimeout) {
+    std::atomic<int> joins{0};
+    const FakeBroker broker([&](const protocol::RequestHeader& h, ByteReader&) {
+        // Lets us in every time and then breaks: must not go on for ever.
+        if (h.api == protocol::Api::kJoinGroup) {
+            ++joins;
+            return joined_frame(h.correlation_id, 0, 0);
+        }
+        return kHangUp;
+    });
+    ConsumerOptions options = fake_group(broker);
+    options.rejoin_timeout = 200ms;
+    Consumer consumer(options);
+    const std::atomic<bool> never{false};
+    EXPECT_NE(connection_error_of([&] { consumer.run([](const Message&) {}, never); }), "<no connection error>");
+    EXPECT_GT(joins, 1);
+    EXPECT_LT(joins, 50);  // it pauses in between
+}
+
+TEST(ConsumerErrors, NoBrokerIsReportedAtOnce) {
+    ConsumerOptions options;
+    options.client.port = unused_port();
+    options.group = "g";
+    options.topic = "t";
+    options.rejoin_timeout = 1h;
+    Consumer consumer(options);
+    EXPECT_THAT(connection_error_of([&] { consumer.poll(); }), testing::HasSubstr("Connection refused"));
 }
