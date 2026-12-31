@@ -227,3 +227,57 @@ TEST_F(BrokerTest, FetchWaitsOnlyWhenThereIsNothingToSay) {
     request.max_wait_ms = 0xFFFFFFFF;
     EXPECT_EQ(raw(request, true).wait->limit, 60'000ms);
 }
+
+TEST_F(BrokerTest, NonsenseIsAnsweredAndTheConnectionClosed) {
+    const auto send = [&](const std::string& frame) { return read_reply(broker_->handle(1, frame, true)); };
+    for (const std::string& frame : {std::string(), std::string("abc"), std::string(5, '\0')}) {
+        const Answer answer = send(frame);
+        EXPECT_EQ(answer.header.error, ErrorCode::kMalformedRequest);
+        EXPECT_TRUE(answer.close);
+    }
+    const std::string frame = frame_without_size(request_frame(9, DescribeTopicRequest{"orders"}));
+    Answer answer = send(frame + "x");  // more than the request
+    EXPECT_EQ(answer.header.error, ErrorCode::kMalformedRequest);
+    EXPECT_EQ(answer.header.correlation_id, 9u);
+    answer = send(frame.substr(0, frame.size() - 1));
+    EXPECT_EQ(answer.header.error, ErrorCode::kMalformedRequest);
+    EXPECT_TRUE(answer.close);
+
+    std::string future = frame;
+    future[0] = 99;
+    answer = send(future);
+    EXPECT_EQ(answer.header.error, ErrorCode::kUnsupportedVersion);
+    EXPECT_TRUE(answer.close);
+
+    std::string unknown = frame;
+    unknown[1] = 77;
+    answer = send(unknown);
+    EXPECT_EQ(answer.header.error, ErrorCode::kUnknownApi);
+    EXPECT_FALSE(answer.close);  // the frame itself was fine
+}
+
+TEST_F(BrokerTest, RandomFramesNeverBreakIt) {
+    create("orders", {2, 5, 10});
+    produce("orders", 0, {make_record("safe")});
+    std::vector<std::string> samples;
+    const auto add = [&](const auto& request) { samples.push_back(frame_without_size(request_frame(1, request))); };
+    add(ProduceRequest{"orders", 1, {make_record("a", "b")}});
+    add(fetch_from("orders", {{0, 0}, {1, 0}}));
+    add(JoinGroupRequest{"g", "orders", 0, 1});
+    add(CommitRequest{"g", "orders", 0, 1});
+    add(NackRequest{"g", "orders", 0, 0, "why"});
+    add(DescribeGroupRequest{"g", "orders"});
+    add(ListOffsetsRequest{"orders", 0});
+    std::mt19937 random(11);
+    for (int round = 0; round < 5000; ++round) {
+        std::string frame = samples[random() % samples.size()];
+        for (int change = 0; change < 1 + round % 3; ++change) {
+            // Not the byte that picks the request: a round of random topic
+            // creation would only fill the disk.
+            const size_t at = random() % frame.size();
+            if (at != 1) frame[at] = static_cast<char>(random());
+        }
+        read_reply(broker_->handle(random() % 3, frame, false));
+    }
+    EXPECT_EQ(decode_records(call(fetch_from("orders", {{0, 0}})).partitions[0].records).at(0).value, "safe");
+}
