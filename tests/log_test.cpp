@@ -158,3 +158,32 @@ TEST(Log, BatchLargerThanASegmentGetsItsOwn) {
     EXPECT_EQ(log.read_one(2).value, std::string(3000, 'y'));
     EXPECT_EQ(log.read_one(3).value, "value-3");
 }
+
+// The core promise. Cut the file at every possible byte, as a crash could, and
+// check that exactly the whole messages survive and the log still works.
+TEST(LogRecovery, SurvivesACutAtEveryByte) {
+    const TempDir source;
+    std::vector<uint64_t> record_ends;
+    {
+        Log log(source.path(), {});
+        for (int i = 0; i < 6; ++i) {
+            append_values(log, i, i + 1);
+            record_ends.push_back(fs::file_size(files_with(source.path(), ".log").front()));
+        }
+    }
+    const fs::path name = files_with(source.path(), ".log").front().filename();
+    const std::string whole = read_file(source.path() / name);
+
+    for (size_t cut = 0; cut <= whole.size(); ++cut) {
+        const TempDir dir;
+        write_file(dir.path() / name, whole.substr(0, cut));
+        Log log(dir.path(), small_segments(100'000));
+        const auto survivors = static_cast<int>(
+            std::count_if(record_ends.begin(), record_ends.end(), [&](uint64_t end) { return end <= cut; }));
+        const uint64_t kept = survivors == 0 ? 0 : record_ends[static_cast<size_t>(survivors) - 1];
+        ASSERT_EQ(log.end_offset(), static_cast<uint64_t>(survivors)) << "cut at " << cut;
+        ASSERT_EQ(log.truncated_bytes(), cut - kept) << "cut at " << cut;
+        append_values(log, survivors, survivors + 1);
+        expect_values(log, 0, survivors + 1);
+    }
+}
