@@ -230,6 +230,24 @@ TEST_F(ServerTest, IdleClientsKeepNoLargeBuffers) {
     EXPECT_TRUE(eventually([&] { return server.large_buffer_bytes() == 0; })) << server.large_buffer_bytes();
 }
 
+TEST_F(ServerTest, UnfinishedRequestsCannotUseUpAllMemory) {
+    ServerOptions options;
+    options.max_buffer_bytes = 10'000'000;
+    Server& server = start(options);
+    Peer small(server.port());
+    EXPECT_EQ(small.ask("before"), "echo:before");
+    const std::string half = frame_of(std::string(3'000'000, 'x')).substr(0, 1'500'000);
+    std::vector<std::unique_ptr<Peer>> peers;
+    for (int i = 0; i < 20; ++i) {
+        peers.push_back(std::make_unique<Peer>(server.port()));
+        peers.back()->send(half);
+    }
+    EXPECT_TRUE(eventually([&] { return handler_->gone >= 13; }));
+    EXPECT_LE(server.large_buffer_bytes(), options.max_buffer_bytes);
+    EXPECT_EQ(small.ask("after"), "echo:after");
+    EXPECT_EQ(Peer(server.port()).ask(std::string(1'000'000, 'y')).size(), 1'000'005u);
+}
+
 TEST_F(ServerTest, SendsPartsOfFiles) {
     Peer peer(start().port());
     const std::string expected = "[" + contents_ + "|" + contents_.substr(10, 4) + "]";

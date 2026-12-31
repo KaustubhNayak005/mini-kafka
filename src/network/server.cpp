@@ -210,7 +210,8 @@ void Server::on_event(Connection& c, uint32_t events) {
 // Everything that has to be brought up to date after a connection has moved on.
 void Server::after_step(Connection& c) {
     count_buffers(c);
-    update_interest(c);
+    while (large_buffer_bytes_ > options_.max_buffer_bytes && cut_off_largest()) {}
+    if (!c.dead) update_interest(c);
 }
 
 void Server::count_buffers(Connection& c) {
@@ -220,6 +221,19 @@ void Server::count_buffers(Connection& c) {
     }
     large_buffer_bytes_ += bytes - c.counted_buffer_bytes;  // may wrap around, and back
     c.counted_buffer_bytes = bytes;
+}
+
+// Requests that have arrived completely are left alone: they are being handled
+// and give their memory back soon. Returns false if there are no others.
+bool Server::cut_off_largest() {
+    Connection* largest = nullptr;
+    for (auto& [id, connection] : connections_) {
+        const size_t size = connection.input.capacity();
+        if (size > kSmallBuffer && (largest == nullptr || size > largest->input.capacity())) largest = &connection;
+    }
+    if (largest == nullptr) return false;
+    kill(*largest);
+    return true;
 }
 
 // While a request is being handled we take in only a little of the next one.
@@ -421,6 +435,9 @@ void Server::kill(Connection& c) {
     c.fd.reset();  // also removes it from epoll
     c.output.clear();
     c.output_index = 0;
+    release(c.input);
+    c.input_used = 0;
+    count_buffers(c);
     dead_.push_back(c.id);
 }
 

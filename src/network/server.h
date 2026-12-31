@@ -56,6 +56,9 @@ struct ServerOptions {
     size_t workers = 4;
     uint32_t max_frame_bytes = 32 * 1024 * 1024;
     size_t max_connections = 10'000;
+    // For large requests of all clients together. If it is not enough, the
+    // client with the largest unfinished request is cut off.
+    size_t max_buffer_bytes = 512 * 1024 * 1024;
 };
 
 // One thread watches every connection with epoll and never blocks. It hands
@@ -122,6 +125,7 @@ private:
     void check_waiting();
     void after_step(Connection& c);
     void count_buffers(Connection& c);
+    bool cut_off_largest();
     void update_interest(Connection& c);
     void kill(Connection& c);
     void sweep();
