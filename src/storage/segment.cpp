@@ -76,10 +76,11 @@ Segment::Segment(std::filesystem::path dir, uint64_t base_offset, uint32_t index
 std::shared_ptr<Segment> Segment::create(const std::filesystem::path& dir, uint64_t base_offset,
                                          uint32_t index_interval) {
     std::shared_ptr<Segment> segment(new Segment(dir, base_offset, index_interval));
-    // The .log goes last: only that file makes a segment exist (see Log::Log).
+    // Whatever can fail comes first. Only the .log file makes a segment exist.
+    const UniqueFd folder = open_dir(dir);
     segment->index_fd_ = open_file(segment->index_path_, O_RDWR | O_CREAT | O_TRUNC);
     segment->log_fd_ = open_file(segment->log_path_, O_RDWR | O_CREAT | O_TRUNC);
-    sync_dir(dir);
+    sync_dir(folder);
     return segment;
 }
 

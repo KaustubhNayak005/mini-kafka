@@ -60,6 +60,8 @@ uint64_t file_size(int fd);
 void sync_file(int fd);
 // A new, renamed or deleted file is only durable once its folder is synced.
 void sync_dir(const std::filesystem::path& dir);
+UniqueFd open_dir(const std::filesystem::path& dir);
+void sync_dir(const UniqueFd& dir);
 
 // Replaces a file so that a crash leaves either the old or the new contents.
 void write_file_atomically(const std::filesystem::path& path, std::string_view contents);

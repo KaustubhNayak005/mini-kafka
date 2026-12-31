@@ -74,11 +74,18 @@ void sync_file(int fd) {
     }
 }
 
-void sync_dir(const std::filesystem::path& dir) {
-    const UniqueFd fd = open_file(dir, O_RDONLY | O_DIRECTORY);
-    while (::fsync(fd.get()) != 0) {
-        if (errno != EINTR) throw_errno("fsync " + dir.string());
+UniqueFd open_dir(const std::filesystem::path& dir) {
+    return open_file(dir, O_RDONLY | O_DIRECTORY);
+}
+
+void sync_dir(const UniqueFd& dir) {
+    while (::fsync(dir.get()) != 0) {
+        if (errno != EINTR) throw_errno("fsync of a folder");
     }
+}
+
+void sync_dir(const std::filesystem::path& dir) {
+    sync_dir(open_dir(dir));
 }
 
 void write_file_atomically(const std::filesystem::path& path, std::string_view contents) {

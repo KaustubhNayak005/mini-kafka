@@ -4,12 +4,11 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
-#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
 #include <functional>
 #include <optional>
 #include <thread>
@@ -30,6 +29,7 @@ std::function<std::optional<int>(int fd)> on_fsync;
 std::function<std::optional<ssize_t>(int fd, const void* data, size_t size, off_t position)> on_pwrite;
 std::function<std::optional<int>(int fd)> on_ftruncate;
 std::function<void(const std::string& path)> on_unlink;
+std::function<std::optional<int>()> on_open;
 
 template <typename F>
 F real(const char* name) {
@@ -86,6 +86,18 @@ extern "C" int unlink(const char* path) noexcept {
     return next(path);
 }
 
+extern "C" int open(const char* path, int flags, ...) {
+    static const auto next = real<int (*)(const char*, int, ...)>("open");
+    if (on_open) {
+        if (const auto result = on_open()) return *result;
+    }
+    va_list rest;
+    va_start(rest, flags);
+    const mode_t mode = (flags & O_CREAT) != 0 ? va_arg(rest, mode_t) : 0;
+    va_end(rest);
+    return next(path, flags, mode);
+}
+
 namespace {
 
 thread_local bool t_starts_new_segment = false;
@@ -100,6 +112,7 @@ protected:
         on_pwrite = nullptr;
         on_ftruncate = nullptr;
         on_unlink = nullptr;
+        on_open = nullptr;
     }
 
     static LogOptions options(FsyncMode fsync, uint64_t segment_bytes = 1000) {
@@ -258,4 +271,46 @@ TEST_F(DiskFault, OldSegmentsAreDeletedOneByOne) {
     std::string expected;
     for (size_t i = 0; i < deleted; ++i) expected += "ds";
     EXPECT_EQ(events, expected);
+}
+
+// Too many open files is a passing problem and must not stop a partition for
+// good, however far starting a new segment got.
+TEST_F(DiskFault, RunningOutOfFileDescriptorsPasses) {
+    for (int spare = 0; spare < 4; ++spare) {
+        SCOPED_TRACE(spare);
+        const TempDir dir;
+        size_t written = 1;
+        {
+            Log log(dir.path(), options(FsyncMode::kNever));
+            append(log, 600);
+            int opened = 0;
+            on_open = [&] { return ++opened > spare ? std::optional<int>(fail(EMFILE)) : std::nullopt; };
+            const ErrorCode error = error_of([&] { append(log, 600); });
+            work_again();
+            if (error == ErrorCode::kNone) ++written;
+            append(log, 600);
+            append(log, 10);
+            written += 2;
+            EXPECT_EQ(count(log), written);
+        }
+        const Log log(dir.path(), options(FsyncMode::kNever));
+        EXPECT_EQ(count(log), written);
+    }
+}
+
+// The new file exists, but whether it would survive a power cut is unknown.
+// Going on in the old segment could then hide what is written there.
+TEST_F(DiskFault, AFolderThatCannotBeSavedStopsThePartition) {
+    {
+        Log log(dir_.path(), options(FsyncMode::kNever));
+        append(log, 600);
+        on_fsync = [](int) { return fail(EIO); };
+        EXPECT_EQ(error_of([&] { append(log, 600); }), ErrorCode::kStorage);
+        work_again();
+        EXPECT_EQ(error_of([&] { append(log, 10); }), ErrorCode::kStorage);
+        EXPECT_EQ(count(log), 1u);
+    }
+    Log log(dir_.path(), options(FsyncMode::kNever));
+    EXPECT_EQ(append(log, 10), 1u);
+    EXPECT_EQ(count(log), 2u);
 }

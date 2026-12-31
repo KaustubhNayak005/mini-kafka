@@ -123,7 +123,9 @@ void Log::roll_locked() {
         // Usually a full disk. The old segment stays in use, and the next append
         // tries again. But if the new .log file does exist, the old segment must
         // not grow: after a restart it would seem to end where the new one starts.
-        if (fs::is_regular_file(dir_ / (Segment::file_stem(next) + ".log"))) failed_ = true;
+        std::error_code unknown;
+        const fs::file_type found = fs::status(dir_ / (Segment::file_stem(next) + ".log"), unknown).type();
+        if (found == fs::file_type::regular || found == fs::file_type::none) failed_ = true;
         throw;
     }
 }
