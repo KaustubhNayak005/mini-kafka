@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/error.h"
+#include "storage/record.h"
 
 namespace mk::test {
 
@@ -44,6 +45,13 @@ inline std::string read_file(const std::filesystem::path& path) {
 
 inline void write_file(const std::filesystem::path& path, const std::string& contents) {
     std::ofstream(path, std::ios::binary | std::ios::trunc) << contents;
+}
+
+inline Record make_record(std::string value, std::string key = "") {
+    Record record;
+    record.key = std::move(key);
+    record.value = std::move(value);
+    return record;
 }
 
 // Runs `action` and returns the error code it threw, or kNone.
