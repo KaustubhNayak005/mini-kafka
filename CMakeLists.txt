@@ -14,6 +14,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(MK_BUILD_TESTS "Build the tests" ON)
 option(MK_WERROR "Treat compiler warnings as errors" OFF)
 
 add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor -Woverloaded-virtual)
@@ -29,3 +30,8 @@ add_library(mk_storage STATIC
   src/common/file.cpp)
 target_include_directories(mk_storage PUBLIC src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mk_storage PUBLIC Threads::Threads)
+
+if(MK_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
