@@ -4,6 +4,10 @@
 #include <cstddef>
 #include <cstring>
 
+#if defined(__x86_64__)
+#include <nmmintrin.h>
+#endif
+
 namespace mk {
 namespace {
 
@@ -23,6 +27,22 @@ constexpr auto kTable = [] {
     }
     return table;
 }();
+
+#if defined(__x86_64__)
+__attribute__((target("sse4.2"))) uint32_t crc32c_sse42(std::string_view data, uint32_t previous) {
+    uint64_t crc = static_cast<uint32_t>(~previous);
+    const char* p = data.data();
+    size_t left = data.size();
+    for (; left >= 8; p += 8, left -= 8) {
+        uint64_t word;
+        std::memcpy(&word, p, 8);
+        crc = _mm_crc32_u64(crc, word);
+    }
+    auto crc32 = static_cast<uint32_t>(crc);
+    for (; left > 0; ++p, --left) crc32 = _mm_crc32_u8(crc32, static_cast<uint8_t>(*p));
+    return ~crc32;
+}
+#endif
 
 }  // namespace
 
@@ -45,6 +65,10 @@ uint32_t crc32c_portable(std::string_view data, uint32_t previous) {
 }
 
 uint32_t crc32c(std::string_view data, uint32_t previous) {
+#if defined(__x86_64__)
+    static const bool has_instruction = __builtin_cpu_supports("sse4.2");
+    if (has_instruction) return crc32c_sse42(data, previous);
+#endif
     return crc32c_portable(data, previous);
 }
 
