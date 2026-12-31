@@ -187,3 +187,69 @@ TEST(LogRecovery, SurvivesACutAtEveryByte) {
         expect_values(log, 0, survivors + 1);
     }
 }
+
+TEST(LogRecovery, DamageAtAnyByteNeverReturnsWrongData) {
+    const TempDir source;
+    {
+        Log log(source.path(), {});
+        append_values(log, 0, 5);
+    }
+    const fs::path name = files_with(source.path(), ".log").front().filename();
+    const std::string whole = read_file(source.path() / name);
+    const size_t record_size = whole.size() / 5;
+
+    for (size_t at = 0; at < whole.size(); ++at) {
+        const TempDir dir;
+        std::string damaged = whole;
+        damaged[at] = static_cast<char>(damaged[at] ^ 0x20);
+        write_file(dir.path() / name, damaged);
+        const Log log(dir.path(), {});
+        ASSERT_EQ(log.end_offset(), at / record_size) << "damage at " << at;
+        expect_values(log, 0, static_cast<int>(at / record_size));
+    }
+}
+
+TEST(LogRecovery, KeepsACopyWhenGoodRecordsFollowTheDamage) {
+    const TempDir dir;
+    {
+        Log log(dir.path(), {});
+        append_values(log, 0, 5);
+    }
+    const fs::path path = files_with(dir.path(), ".log").front();
+    std::string bytes = read_file(path);
+    const size_t record_size = bytes.size() / 5;
+    bytes[2 * record_size + 30] ^= 1;
+    write_file(path, bytes);
+
+    const Log log(dir.path(), {});
+    EXPECT_EQ(log.end_offset(), 2u);
+    const auto copies = files_with(dir.path(), ".damaged");
+    ASSERT_EQ(copies.size(), 1u);
+    EXPECT_EQ(read_file(copies.front()), bytes.substr(2 * record_size));
+}
+
+TEST(LogRecovery, HalfWrittenEndLeavesNoCopy) {
+    const TempDir dir;
+    {
+        Log log(dir.path(), {});
+        append_values(log, 0, 5);
+    }
+    const fs::path path = files_with(dir.path(), ".log").front();
+    fs::resize_file(path, fs::file_size(path) - 3);
+    const Log log(dir.path(), {});
+    EXPECT_EQ(log.end_offset(), 4u);
+    EXPECT_TRUE(files_with(dir.path(), ".damaged").empty());
+}
+
+TEST(LogRecovery, RecordsOutOfSequenceAreCutOff) {
+    const TempDir dir;
+    std::string bytes;
+    for (const uint64_t offset : {0u, 1u, 5u}) {
+        Record record = make_record("x");
+        record.offset = offset;
+        encode_record(bytes, record);
+    }
+    write_file(dir.path() / (Segment::file_stem(0) + ".log"), bytes);
+    const Log log(dir.path(), {});
+    EXPECT_EQ(log.end_offset(), 2u);
+}
