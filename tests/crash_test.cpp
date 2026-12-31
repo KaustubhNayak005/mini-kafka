@@ -191,3 +191,88 @@ TEST_P(CrashTest, ConfirmedMessagesSurviveKillNine) {
 
 INSTANTIATE_TEST_SUITE_P(EveryFsyncMode, CrashTest, testing::Values("always", "interval", "never"),
                          [](const auto& mode) { return mode.param; });
+
+// Consumers get everything at least once, whatever is killed when. The group's
+// position must never be ahead of the work that was really done.
+TEST(CrashGroupTest, NothingIsSkippedAndBadMessagesReachTheDeadLetterTopic) {
+    const TempDir data;
+    const unsigned seed = setting("MK_CRASH_SEED", std::random_device{}());
+    SCOPED_TRACE("MK_CRASH_SEED=" + std::to_string(seed));
+    std::mt19937 random(seed);
+    constexpr int kMessages = 3000;
+    const auto is_bad = [](int number) { return number % 50 == 7; };
+
+    {
+        ServerProcess server(data.path(), "always");
+        client::Client(server.client_options()).create_topic("t", {kPartitions, 3, 1});
+        client::ProducerOptions options;
+        options.client = server.client_options();
+        options.batch_records = 50;
+        client::Producer producer("t", options);
+        for (int i = 0; i < kMessages; ++i) producer.send(std::to_string(i));
+        producer.flush();
+    }
+
+    std::set<int> handled;
+    int kills = 0;
+    int deliveries = 0;
+    for (bool finished = false; !finished;) {
+        ASSERT_LT(kills, 200) << "no progress";
+        ServerProcess server(data.path(), "always");
+        client::ConsumerOptions options;
+        options.client = server.client_options();
+        options.group = "g";
+        options.topic = "t";
+        options.max_wait = 50ms;
+        options.max_bytes = 500;       // a dozen messages, so that there are many commits to interrupt
+        options.rejoin_timeout = 0ms;  // the broker is gone for good; do not wait for it
+
+        // Short lives at first; a little longer each time, so that a slow
+        // machine gets through as well.
+        const auto life = std::chrono::milliseconds(3 + random() % 20 + static_cast<unsigned>(kills));
+        std::atomic<bool> stop{false};
+        std::thread killer([&] {
+            std::this_thread::sleep_for(life);
+            server.kill();
+            stop = true;
+        });
+        try {
+            client::Consumer consumer(options);
+            consumer.run(
+                [&](const client::Message& message) {
+                    ++deliveries;
+                    const int number = std::stoi(message.record.value);
+                    if (is_bad(number)) throw std::runtime_error("bad message");
+                    handled.insert(number);
+                },
+                stop);
+        } catch (const client::ConnectionError&) {
+            // the kill
+        }
+        killer.join();
+        ++kills;
+
+        ServerProcess check(data.path(), "always");
+        client::Client client(check.client_options());
+        finished = true;
+        for (const auto& p : client.describe_group("g", "t").partitions) finished = finished && p.lag() == 0;
+    }
+
+    EXPECT_GT(kills, 3) << "too few kills to prove anything";
+    for (int i = 0; i < kMessages; ++i) EXPECT_EQ(handled.contains(i), !is_bad(i)) << "message " << i;
+
+    // Every bad message is in the dead-letter topic, perhaps more than once.
+    ServerProcess server(data.path(), "always");
+    client::Client client(server.client_options());
+    std::set<int> dead;
+    size_t dead_records = 0;
+    for (uint32_t partition = 0; partition < kPartitions; ++partition) {
+        for (const Record& record : read_partition(client, "t.dlq", partition)) {
+            dead.insert(std::stoi(record.value));
+            ++dead_records;
+        }
+    }
+    for (int i = 0; i < kMessages; ++i) EXPECT_EQ(dead.contains(i), is_bad(i)) << "message " << i;
+    std::cout << "[ crash    ] group: " << kills << " kills, " << deliveries << " deliveries of " << kMessages
+              << " messages, " << dead.size() << " bad ones dead-lettered (" << dead_records << " copies)\n";
+}
