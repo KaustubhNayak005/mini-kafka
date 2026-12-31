@@ -341,3 +341,25 @@ TEST_F(ServerTest, ManyClientsAtOnce) {
     }
     for (auto& client : clients) EXPECT_EQ(client.get(), 100);
 }
+
+TEST_F(ServerTest, StopFinishesTheRunningRequest) {
+    Peer peer(start().port());
+    peer.send(frame_of("slow"));
+    ASSERT_TRUE(eventually([&] { return handler_->handled == 1; }));
+    stop();
+    EXPECT_EQ(peer.receive(), "echo:slow");
+    EXPECT_EQ(peer.receive(), "<closed>");
+    EXPECT_EQ(handler_->gone, 1);
+}
+
+TEST_F(ServerTest, PortInUseIsAClearError) {
+    Server& server = start();
+    ServerOptions options;
+    options.port = server.port();
+    try {
+        const Server second(options, *handler_);
+        FAIL() << "expected an error";
+    } catch (const Error& e) {
+        EXPECT_THAT(e.what(), testing::HasSubstr("Address already in use"));
+    }
+}
