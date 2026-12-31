@@ -94,6 +94,25 @@ Every partition is a folder of segment files. A record is a length, a CRC32C che
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the reasons for it, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes every byte.
 
+## Numbers
+
+Measured with `minikafka-bench`: 4 producers, 4 consumers and 4 partitions, messages of 100 bytes in batches of 500. Everything runs on one laptop (Intel i5-12500H on battery, Samsung NVMe SSD, Ubuntu 24.04 in WSL2). Each number is the median of three runs, with 5 million messages for `always` and 20 million for the others.
+
+| `--fsync` | Produce | Consume | Latency p50 | Latency p99 |
+|---|---|---|---|---|
+| `always` (default) | 315,000 msg/s, 32 MB/s | 11.7 million msg/s, 1.2 GB/s | 5.0 ms | 88 ms |
+| `interval` | 2.1 million msg/s, 213 MB/s | 12.2 million msg/s, 1.2 GB/s | 1.1 ms | 1.6 ms |
+| `never` | 2.4 million msg/s, 244 MB/s | 12.4 million msg/s, 1.2 GB/s | 1.0 ms | 1.5 ms |
+
+Latency is the time from the producer to the consumer, for single messages at 200 per second. Half of the messages were at least as fast as p50, and 99% at least as fast as p99. How to read this:
+
+- **Safety costs speed.** With `always`, a batch is confirmed only when the disk has it, which takes about 5 ms here. Larger batches help the most: with 5,000 messages per batch, a run reached 1.9 million msg/s.
+- **The slowest messages depend on the disk.** With `always`, p99 was anywhere between 14 and 126 ms from run to run.
+- **Without fsync, there are pauses.** When Linux falls behind with writing, it makes writers wait. In five of the six runs the slowest batch took about 0.5 to 1.4 seconds.
+- **Consuming is fast because the messages are still in memory**, and `sendfile` passes them on without a copy. Old messages come from the disk and are slower.
+
+To measure your own machine, start a broker and run `build/release/minikafka-bench`.
+
 ## What it promises, and what it does not
 
 **At-least-once delivery.** A confirmed message reaches every consumer group, but it can arrive twice: when a producer has to repeat a request because the answer got lost, or when a consumer dies before it commits. Consumers should cope with repeats.
