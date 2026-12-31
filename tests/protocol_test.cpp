@@ -1,0 +1,100 @@
+#include <random>
+
+#include "protocol/messages.h"
+#include "test_util.h"
+
+using namespace mk;
+using namespace mk::protocol;
+using namespace mk::test;
+
+namespace {
+
+template <typename Message>
+std::string encoded(const Message& message) {
+    ByteWriter w;
+    message.encode(w);
+    return w.take();
+}
+
+// Encodes, decodes and encodes again. Equal bytes mean that nothing was lost.
+template <typename Message>
+Message round_trip(const Message& message) {
+    const std::string bytes = encoded(message);
+    ByteReader r(bytes);
+    Message copy = Message::decode(r);
+    EXPECT_NO_THROW(r.expect_end());
+    EXPECT_EQ(encoded(copy), bytes);
+    return copy;
+}
+
+// Every shorter version of a valid message must be refused, not misread.
+template <typename Message>
+void expect_every_cut_refused(const Message& message) {
+    const std::string bytes = encoded(message);
+    for (size_t size = 0; size < bytes.size(); ++size) {
+        ByteReader r(std::string_view(bytes).substr(0, size));
+        EXPECT_EQ(error_of([&] { Message::decode(r); }), ErrorCode::kMalformedRequest) << "cut to " << size;
+    }
+}
+
+ProduceRequest sample_produce() {
+    ProduceRequest q;
+    q.topic = "orders";
+    q.partition = 3;
+    q.records = {make_record("one", "k"), make_record(std::string("\0\xFF", 2))};
+    q.records[0].headers = {{"a", "1"}, {"b", ""}};
+    q.records[1].timestamp_ms = 12345;
+    return q;
+}
+
+NackRequest sample_nack() {
+    NackRequest q;
+    q.group = "billing";
+    q.topic = "orders";
+    q.partition = 1;
+    q.offset = 99;
+    q.reason = "card declined";
+    return q;
+}
+
+}  // namespace
+
+TEST(Protocol, TopicMessages) {
+    CreateTopicRequest create;
+    create.name = "orders";
+    create.config = {8, 3, 250};
+    const CreateTopicRequest copy = round_trip(create);
+    EXPECT_EQ(copy.name, "orders");
+    EXPECT_EQ(copy.config, create.config);
+
+    TopicList list;
+    list.topics = {{"a", {1, 2, 3}}, {"b", {4, 5, 6}}};
+    EXPECT_EQ(round_trip(list).topics.at(1).config.retry_backoff_ms, 6u);
+    EXPECT_EQ(round_trip(DescribeTopicRequest{"orders"}).topic, "orders");
+}
+
+TEST(Protocol, ProduceMessages) {
+    const ProduceRequest copy = round_trip(sample_produce());
+    EXPECT_EQ(copy.partition, 3u);
+    EXPECT_EQ(copy.records, sample_produce().records);
+    EXPECT_EQ(round_trip(ProduceResponse{1234}).base_offset, 1234u);
+}
+
+TEST(Protocol, FetchMessages) {
+    FetchRequest q;
+    q.topic = "orders";
+    q.max_wait_ms = 500;
+    q.max_bytes = 1000;
+    q.positions = {{0, 5}, {2, 7}};
+    EXPECT_EQ(round_trip(q).positions.at(1).offset, 7u);
+
+    ByteWriter w;
+    w.num<uint32_t>(1);
+    FetchedPartition{2, ErrorCode::kNone, 1, 9, ""}.encode_without_records(w, 3);
+    w.raw("abc");
+    ByteReader r(w.view());
+    const FetchResponse p = FetchResponse::decode(r);
+    ASSERT_EQ(p.partitions.size(), 1u);
+    EXPECT_EQ(p.partitions[0].end_offset, 9u);
+    EXPECT_EQ(p.partitions[0].records, "abc");
+}
