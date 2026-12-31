@@ -253,3 +253,34 @@ TEST(LogRecovery, RecordsOutOfSequenceAreCutOff) {
     const Log log(dir.path(), {});
     EXPECT_EQ(log.end_offset(), 2u);
 }
+
+TEST(LogRecovery, RebuildsMissingOrBrokenIndexes) {
+    const std::vector<std::string> bad_indexes{"", "abc", std::string(8, '\xFF'), std::string(64, '\0')};
+    for (const std::string& bad : bad_indexes) {
+        const TempDir dir;
+        { append_values(*std::make_unique<Log>(dir.path(), small_segments()), 0, 60); }
+        for (const fs::path& index : files_with(dir.path(), ".index")) write_file(index, bad);
+        const Log log(dir.path(), small_segments());
+        expect_values(log, 0, 60);
+    }
+    const TempDir dir;
+    { append_values(*std::make_unique<Log>(dir.path(), small_segments()), 0, 60); }
+    for (const fs::path& index : files_with(dir.path(), ".index")) fs::remove(index);
+    expect_values(Log(dir.path(), small_segments()), 0, 60);
+}
+
+TEST(LogRecovery, PlausibleButWrongIndexOnlyCostsTime) {
+    const TempDir dir;
+    { append_values(*std::make_unique<Log>(dir.path(), small_segments(100'000)), 0, 60); }
+    // Force a second segment so that the first is opened as sealed.
+    { append_values(*std::make_unique<Log>(dir.path(), small_segments(100)), 60, 61); }
+    const fs::path index = files_with(dir.path(), ".index").front();
+    std::string bytes = read_file(index);
+    ASSERT_GE(bytes.size(), 24u);
+    bytes[8 + 4] = static_cast<char>(bytes[8 + 4] + 1);  // second entry points one byte too far
+    write_file(index, bytes);
+    const Log log(dir.path(), small_segments(100'000));
+    for (uint64_t offset = 0; offset < 61; ++offset) {
+        EXPECT_EQ(log.read_one(offset).value, "value-" + std::to_string(offset));
+    }
+}
