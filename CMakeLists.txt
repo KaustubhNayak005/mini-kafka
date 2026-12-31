@@ -42,6 +42,9 @@ target_link_libraries(mk_storage PUBLIC Threads::Threads)
 add_library(mk_protocol STATIC src/protocol/messages.cpp)
 target_link_libraries(mk_protocol PUBLIC mk_storage)
 
+add_library(mk_network STATIC src/network/worker_pool.cpp)
+target_link_libraries(mk_network PUBLIC mk_storage)
+
 if(MK_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
