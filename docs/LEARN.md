@@ -224,3 +224,153 @@ A disk is not endless. **Retention** is the rule for deleting: "keep the last 10
 *Without it:* the disk fills up, and then nothing works any more.
 
 *Code:* `Log::enforce_retention`
+
+## Part 2: Experiments
+
+Build first (see [CONTRIBUTING.md](../CONTRIBUTING.md)). Then open two terminals in the project folder and run this in both, so that you can type the program names directly:
+
+```bash
+export PATH="$PWD/build/release:$PATH"
+```
+
+Start the broker in terminal 1 and leave it running:
+
+```bash
+minikafka-server --data-dir /tmp/learn
+```
+
+### Experiment 1: Send and read (steps 1 to 4)
+
+In terminal 2:
+
+```bash
+minikafka topic create pizza
+printf 'hello\nhi\nkafka\n' | minikafka produce pizza
+minikafka consume pizza --from-beginning --exit-when-idle 500 --details
+```
+
+You see the three messages with their offsets 0, 1 and 2. Run the last line again: they are still there. Reading removes nothing.
+
+### Experiment 2: Look inside the file (steps 4 and 5)
+
+```bash
+hexdump -C /tmp/learn/topics/pizza/0/00000000000000000000.log
+```
+
+On the right you can read `hello`, `hi` and `kafka`. On the left is every byte as a two-digit number in base 16. The file starts with `1f 00 00 00`: `1f` is 31, so 31 bytes follow after the checksum. The next four bytes are the checksum. Shortly before `68 65 6c 6c 6f` (hello) you find `05 00 00 00`, the length of `hello`.
+
+The same file, unpacked for people:
+
+```bash
+minikafka inspect /tmp/learn/topics/pizza/0/00000000000000000000.log
+```
+
+### Experiment 3: Kill the broker (step 9)
+
+```bash
+pkill -9 -f minikafka-server
+```
+
+`-9` means: end it at once, with no chance to tidy up. Start it again in terminal 1 and read the messages again. All of them are there.
+
+### Experiment 4: Half a message (step 6)
+
+Stop the broker with Ctrl-C. Cut the last 3 bytes off the file, as if the power had failed in the middle of writing:
+
+```bash
+truncate -s -3 /tmp/learn/topics/pizza/0/00000000000000000000.log
+```
+
+Start the broker again. It says:
+
+```text
+recovered pizza/0: cut off 36 bytes of an unfinished write
+```
+
+Read the topic: `hello` and `hi` are fine, `kafka` is gone. Send another message, and it gets offset 2, the number that has become free.
+
+### Experiment 5: hello becomes jello (step 5)
+
+Stop the broker. Change a single letter in the file and look at it:
+
+```bash
+file=/tmp/learn/topics/pizza/0/00000000000000000000.log
+printf j | dd of=$file bs=1 seek=32 conv=notrunc status=none
+hexdump -C $file | head -3
+minikafka inspect $file
+```
+
+The file now says `jello`, but `inspect` answers "damaged at byte 0". The checksum has noticed it.
+
+Start the broker. It warns you that the partition was damaged and cuts the file at the damaged message, so the topic is now empty. But look into the folder:
+
+```bash
+ls /tmp/learn/topics/pizza/0
+```
+
+There is a `.damaged` file. Good messages came after the bad one, so the broker kept a copy of what it cut off.
+
+**Question:** why did experiment 4 not leave such a file?
+
+### Experiment 6: Two partitions and a group (steps 11 and 17)
+
+```bash
+minikafka topic create orders --partitions 2
+seq 10 | minikafka produce orders
+minikafka consume orders --group kitchen --max-messages 4
+minikafka group describe kitchen orders
+```
+
+You get 1, 3, 5, 7. The messages have no key, so they were dealt out in turn: the odd ones went to partition 0. `LAG` is the number of messages still waiting.
+
+```bash
+minikafka consume orders --group kitchen --exit-when-idle 500
+```
+
+This continues with 9 and then the even numbers. The group remembered its place.
+
+Now with keys. The part before the colon is the key:
+
+```bash
+printf 'anna:order\nben:order\nanna:cancel\nben:pay\n' | minikafka produce orders --key-separator :
+minikafka consume orders --group kitchen --exit-when-idle 500 --details
+```
+
+Everything about anna is in one partition and in the right order. So is everything about ben.
+
+### Experiment 7: A message that always fails (step 19)
+
+```bash
+minikafka topic create jobs --max-attempts 3 --retry-backoff-ms 500
+printf 'good\nbad\nalso good\n' | minikafka produce jobs
+minikafka consume jobs --group g --fail-if-contains bad --exit-when-idle 2500
+```
+
+`bad` is tried three times with growing pauses, then it is moved away, and `also good` gets its turn. Look into the box:
+
+```bash
+minikafka consume jobs.dlq --from-beginning --exit-when-idle 500 --details
+```
+
+The headers tell you where the message came from and why it failed.
+
+### Experiment 8: What does safety cost? (steps 9 and 10)
+
+One producer sends 2,000 messages, one at a time, and waits for each answer. Then sixteen producers share the same work:
+
+```bash
+minikafka-bench --messages 2000 --batch 1 --partitions 1 --producers 1
+minikafka-bench --messages 2000 --batch 1 --partitions 1 --producers 16
+```
+
+Compare the two `produce` lines. In one test on a laptop, sixteen producers together were about six times as fast as one. That is group commit: they share the trips to the disk.
+
+Now stop the broker, start it with `--fsync never` added, and run both again. Everything is much faster. The difference is the price of "really on the disk".
+
+### Tidy up
+
+Stop the broker with Ctrl-C and remove its folder:
+
+```bash
+rm -r /tmp/learn
+```
