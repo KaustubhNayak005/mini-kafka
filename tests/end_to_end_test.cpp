@@ -336,3 +336,171 @@ TEST_F(EndToEnd, PollRespectsThePauseAfterAFailure) {
     impatient.nack(impatient.poll().at(0), "no");
     EXPECT_TRUE(impatient.poll().empty());
 }
+
+TEST_F(EndToEnd, StoppingSkipsNothingAndRepeatsNothing) {
+    create_topic("t", 2);
+    produce("t", 0, numbers(0, 40));
+    produce("t", 1, numbers(40, 80));
+    Consumer consumer(group("t"));
+    std::map<std::string, int> seen;
+    for (int run = 0; run < 8; ++run) {
+        std::atomic<bool> stop{false};
+        int handled = 0;
+        consumer.run(
+            [&](const Message& m) {
+                ++seen[m.record.value];
+                stop = ++handled == 10;
+            },
+            stop);
+        EXPECT_EQ(handled, 10);
+    }
+    EXPECT_EQ(seen.size(), 80u);
+    for (const auto& [value, times] : seen) EXPECT_EQ(times, 1) << value;
+    uint64_t lag = 0;
+    for (const auto& p : broker_->client().describe_group("group", "t").partitions) lag += p.lag();
+    EXPECT_EQ(lag, 0u);
+}
+
+TEST_F(EndToEnd, StopEndsALongWait) {
+    create_topic("t");
+    ConsumerOptions options = group("t");
+    options.max_wait = 60s;
+    Consumer consumer(options);
+    std::atomic<bool> stop{false};
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(50ms);
+        stop = true;
+    });
+    const auto start = Clock::now();
+    consumer.run([](const Message&) {}, stop);
+    EXPECT_LT(Clock::now() - start, 20s);
+    stopper.join();
+}
+
+TEST_F(EndToEnd, ConsumerSurvivesABrokerRestart) {
+    create_topic("t", 2);
+    const uint16_t port = broker_->port();
+    std::atomic<bool> stop{false};
+    std::mutex mutex;
+    std::map<uint32_t, Values> seen;
+    std::atomic<size_t> distinct{0};
+    std::thread consuming([&] {
+        Consumer consumer(group("t"));
+        consumer.run(
+            [&](const Message& m) {
+                std::lock_guard lock(mutex);
+                Values& values = seen[m.partition];
+                // A repeat after the restart is allowed. A gap is not.
+                if (std::find(values.begin(), values.end(), m.record.value) != values.end()) return;
+                values.push_back(m.record.value);
+                ++distinct;
+            },
+            stop);
+    });
+    for (int round = 0; round < 3; ++round) {
+        produce("t", 0, numbers(round * 100, round * 100 + 50));
+        produce("t", 1, numbers(round * 100 + 50, round * 100 + 100));
+        const auto expected = static_cast<size_t>(round + 1) * 100;
+        EXPECT_TRUE(eventually([&] { return distinct == expected; }, 20s)) << "round " << round;
+        broker_.reset();
+        std::this_thread::sleep_for(20ms);
+        start_broker(port);
+    }
+    stop = true;
+    consuming.join();
+    Values expected_first;
+    for (int round = 0; round < 3; ++round) {
+        for (const std::string& value : numbers(round * 100, round * 100 + 50)) expected_first.push_back(value);
+    }
+    EXPECT_EQ(seen[0], expected_first);
+    EXPECT_EQ(seen[1].size(), 150u);
+}
+
+TEST_F(EndToEnd, RetentionMakesASlowConsumerSkip) {
+    broker_.reset();
+    log_.segment_bytes = 500;
+    log_.retention_bytes = 1000;
+    start_broker();
+    create_topic("t");
+    produce("t", 0, {"0"});
+    Consumer consumer(group("t"));
+    EXPECT_EQ(take(consumer, 1).size(), 1u);
+    for (int i = 1; i < 100; ++i) produce("t", 0, {std::to_string(i)});
+    Client client = broker_->client();
+    uint64_t start = 0;
+    // Wait until the clean-up has caught up with the last message.
+    ASSERT_TRUE(eventually([&] {
+        const uint64_t before = std::exchange(start, client.list_offsets("t", 0).start_offset);
+        std::this_thread::sleep_for(50ms);
+        return start > 1 && before == start;
+    }));
+    const std::vector<Message> rest = take(consumer, 100 - start);
+    EXPECT_EQ(values_of(rest), numbers(static_cast<int>(start), 100));
+    EXPECT_EQ(consumer.stats().skipped, start - 1);
+}
+
+TEST_F(EndToEnd, MessageDeletedWhileItsHandlerIsBusy) {
+    broker_.reset();
+    log_.segment_bytes = 500;
+    log_.retention_bytes = 1000;
+    start_broker();
+    create_topic("t", 1, 2);
+    produce("t", 0, {"old and bad"});
+    Consumer consumer(group("t"));
+    std::atomic<bool> stop{false};
+    std::string last;
+    consumer.run(
+        [&](const Message& m) {
+            last = m.record.value;
+            stop = last == "99";
+            if (last != "old and bad") return;
+            for (int i = 1; i < 100; ++i) produce("t", 0, {std::to_string(i)});
+            EXPECT_TRUE(eventually([&] { return broker_->client().list_offsets("t", 0).start_offset > 0; }));
+            throw std::runtime_error("too late anyway");
+        },
+        stop);
+    EXPECT_EQ(last, "99");
+    EXPECT_EQ(consumer.stats().dead_lettered, 0u);
+    EXPECT_GT(consumer.stats().skipped, 0u);
+}
+
+TEST_F(EndToEnd, ManyProducersAndAGroupOfConsumers) {
+    constexpr int kProducers = 4;
+    constexpr int kEach = 500;
+    constexpr uint32_t kConsumers = 3;
+    create_topic("t", 6);
+    std::atomic<bool> stop{false};
+    std::mutex mutex;
+    std::map<std::string, int> seen;
+    std::atomic<int> total{0};
+    std::vector<std::thread> threads;
+    for (uint32_t c = 0; c < kConsumers; ++c) {
+        threads.emplace_back([&, c] {
+            Consumer consumer(group("t", c, kConsumers));
+            consumer.run(
+                [&](const Message& m) {
+                    std::lock_guard lock(mutex);
+                    ++seen[m.record.value];
+                    ++total;
+                },
+                stop);
+        });
+    }
+    std::vector<std::thread> producers;
+    for (int p = 0; p < kProducers; ++p) {
+        producers.emplace_back([&, p] {
+            ProducerOptions options;
+            options.client = broker_->client_options();
+            options.batch_records = 20;
+            Producer producer("t", options);
+            for (int i = 0; i < kEach; ++i) producer.send(std::to_string(p) + "/" + std::to_string(i));
+            producer.flush();
+        });
+    }
+    for (std::thread& thread : producers) thread.join();
+    EXPECT_TRUE(eventually([&] { return total >= kProducers * kEach; }, 30s));
+    stop = true;
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(seen.size(), static_cast<size_t>(kProducers * kEach));
+    EXPECT_EQ(total, kProducers * kEach);  // no failures, so no repeats either
+}
