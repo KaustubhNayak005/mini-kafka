@@ -1,10 +1,13 @@
 // minikafka: talk to a broker from the command line.
 
 #include <poll.h>
+#include <signal.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -23,6 +26,7 @@
 #include <vector>
 
 #include "client/client.h"
+#include "client/consumer.h"
 #include "client/producer.h"
 #include "common/file.h"
 
@@ -50,6 +54,17 @@ Usage: minikafka [--host HOST] [--port PORT] COMMAND
   produce TOPIC                 Send every line of standard input as a message
       --key-separator TEXT      The part of a line before TEXT is the key
 
+  consume TOPIC                 Print messages; Ctrl-C stops
+      --group GROUP             Read as part of a group, which remembers its place
+      --member I/N              Be consumer I of N in the group (from 0, default 0/1)
+      --from-beginning          Without a group: start at the oldest message
+                                instead of waiting for new ones
+      --max-messages N          Stop after N messages
+      --exit-when-idle MS       Stop when nothing has come for this long
+      --fail-if-contains TEXT   Pretend that messages containing TEXT cannot be
+                                processed, to try out retries (needs --group)
+      --details                 Also show partition, offset, time, key and headers
+
 HOST defaults to 127.0.0.1 and PORT to 9092.
 Exit status: 0 = fine, 1 = something failed, 2 = the command was wrong.
 )";
@@ -59,6 +74,16 @@ class UsageError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+
+std::atomic<bool> g_stop{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "needed to set it from a signal handler");
+
+void stop_on_signals() {
+    struct sigaction action{};
+    action.sa_handler = [](int) { g_stop = true; };
+    ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGTERM, &action, nullptr);
+}
 
 template <typename T>
 T parse_number(std::string_view text, const std::string& what, T min = 0, T max = std::numeric_limits<T>::max()) {
@@ -77,8 +102,9 @@ public:
     Arguments(int argc, char** argv) {
         static const std::set<std::string, std::less<>> with_value{
             "--host",  "--port",   "--partitions",   "--max-attempts",   "--retry-backoff-ms", "--key-separator",
+            "--group", "--member", "--max-messages", "--exit-when-idle", "--fail-if-contains",
         };
-        static const std::set<std::string, std::less<>> switches{"--help"};
+        static const std::set<std::string, std::less<>> switches{"--from-beginning", "--details", "--help"};
         for (int i = 1; i < argc; ++i) {
             const std::string argument = argv[i];
             if (!argument.starts_with("--")) {
@@ -124,6 +150,48 @@ private:
     std::vector<std::string> words_;
     std::map<std::string, std::string> options_;
 };
+
+// Shows control characters as \xNN, so that a message cannot garble the terminal.
+std::string printable(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte >= 0x20 && byte != 0x7F) {
+            out += c;
+        } else {
+            std::array<char, 8> code{};
+            std::snprintf(code.data(), code.size(), "\\x%02X", byte);
+            out += code.data();
+        }
+    }
+    return out;
+}
+
+std::string time_text(int64_t timestamp_ms) {
+    const auto seconds = static_cast<time_t>(timestamp_ms / 1000);
+    tm utc{};
+    if (timestamp_ms < 0 || ::gmtime_r(&seconds, &utc) == nullptr) return std::to_string(timestamp_ms) + "ms";
+    std::array<char, 40> date{};
+    const size_t size = ::strftime(date.data(), date.size(), "%Y-%m-%dT%H:%M:%S", &utc);
+    std::array<char, 8> fraction{};
+    std::snprintf(fraction.data(), fraction.size(), ".%03dZ", static_cast<int>(timestamp_ms % 1000));
+    return std::string(date.data(), size) + fraction.data();
+}
+
+std::string details(const Record& record) {
+    std::string out = "offset=" + std::to_string(record.offset) + " time=" + time_text(record.timestamp_ms);
+    if (!record.key.empty()) out += " key=" + printable(record.key);
+    for (const Header& header : record.headers) out += " " + printable(header.name) + "=" + printable(header.value);
+    return out + " | " + printable(record.value);
+}
+
+void print(uint32_t partition, const Record& record, bool with_details) {
+    if (with_details) {
+        std::cout << "partition=" << partition << " " << details(record) << '\n';
+    } else {
+        std::cout << record.value << '\n';
+    }
+}
 
 // Call before telling the broker that messages are done: a message that never
 // reached the screen or the file must not count as consumed.
@@ -275,6 +343,143 @@ int produce(const client::ClientOptions& options, const std::string& topic, cons
     return 0;
 }
 
+// When consume should stop, however it reads.
+class StopRule {
+public:
+    explicit StopRule(const Arguments& arguments)
+        : limit_(arguments.number<uint64_t>("--max-messages", 1)),
+          idle_(arguments.number<uint32_t>("--exit-when-idle", 1)) {}
+
+    void count_message() {
+        ++printed_;
+        active();
+    }
+    // `ahead`: something is due to happen, such as a retry.
+    void active(milliseconds ahead = {}) { last_active_ = std::max(last_active_, Clock::now() + ahead); }
+
+    bool stop() const {
+        return g_stop || (limit_ && printed_ >= *limit_) ||
+               (idle_ && Clock::now() - last_active_ >= milliseconds(*idle_));
+    }
+    milliseconds wait() const { return milliseconds(idle_ ? std::min<uint32_t>(*idle_, 250) : 250); }
+
+private:
+    std::optional<uint64_t> limit_;
+    std::optional<uint32_t> idle_;
+    uint64_t printed_ = 0;
+    Clock::time_point last_active_ = Clock::now();
+};
+
+int consume_group(client::ConsumerOptions options, const Arguments& arguments) {
+    if (arguments.has("--from-beginning")) {
+        throw UsageError("--from-beginning is for reading without a group; use 'group seek' to move a group");
+    }
+    if (const auto member = arguments.text("--member")) {
+        const size_t slash = member->find('/');
+        if (slash == std::string::npos) throw UsageError("--member must look like 0/2, not '" + *member + "'");
+        const std::string_view text = *member;
+        options.member_count = parse_number<uint32_t>(text.substr(slash + 1), "the member count", 1);
+        options.member_index =
+            parse_number<uint32_t>(text.substr(0, slash), "the member number", 0, options.member_count - 1);
+    }
+    const std::optional<std::string> bad_text = arguments.text("--fail-if-contains");
+    const bool with_details = arguments.has("--details");
+    StopRule rule(arguments);
+    options.max_wait = rule.wait();
+    client::Consumer consumer(options);
+
+    while (!rule.stop()) {
+        const std::vector<client::Message> messages = consumer.poll();
+        std::map<uint32_t, const client::Message*> done;  // the last one per partition
+        std::set<uint32_t> set_aside;                     // partitions with a failure: the rest comes again
+        for (const client::Message& message : messages) {
+            if (rule.stop()) break;
+            if (set_aside.contains(message.partition)) continue;
+            if (bad_text && message.record.value.find(*bad_text) != std::string::npos) {
+                flush_output();
+                const auto result = consumer.nack(message, "contains '" + *bad_text + "'");
+                done.erase(message.partition);
+                set_aside.insert(message.partition);
+                std::cerr << "failed: partition " << message.partition << " offset " << message.record.offset
+                          << ", attempt " << result.attempts;
+                if (result.dead_lettered) {
+                    std::cerr << ", moved to " << result.dead_letter_topic << '\n';
+                } else {
+                    std::cerr << ", trying again in " << result.retry_after_ms << " ms\n";
+                }
+                rule.active(milliseconds(result.retry_after_ms));
+                continue;
+            }
+            print(message.partition, message.record, with_details);
+            done[message.partition] = &message;
+            rule.count_message();
+        }
+        flush_output();
+        for (const auto& [partition, message] : done) consumer.commit(*message);
+    }
+    return 0;
+}
+
+int consume_all(const client::ClientOptions& options, const std::string& topic, const Arguments& arguments) {
+    for (const char* option : {"--member", "--fail-if-contains"}) {
+        if (arguments.has(option)) throw UsageError(std::string(option) + " needs --group");
+    }
+    const bool with_details = arguments.has("--details");
+    StopRule rule(arguments);
+    client::Client broker(options);
+
+    protocol::FetchRequest request;
+    request.topic = topic;
+    request.max_bytes = 1024 * 1024;
+    request.max_wait_ms = static_cast<uint32_t>(rule.wait().count());
+    const uint32_t partitions = broker.describe_topic(topic).config.partitions;
+    for (uint32_t p = 0; p < partitions; ++p) {
+        const protocol::ListOffsetsResponse offsets = broker.list_offsets(topic, p);
+        request.positions.push_back({p, arguments.has("--from-beginning") ? offsets.start_offset : offsets.end_offset});
+    }
+
+    while (!rule.stop()) {
+        for (const protocol::FetchedPartition& fetched : broker.fetch(request).partitions) {
+            const auto position =
+                std::find_if(request.positions.begin(), request.positions.end(),
+                             [&](const auto& candidate) { return candidate.partition == fetched.partition; });
+            if (position == request.positions.end()) continue;
+            if (fetched.error == ErrorCode::kOffsetOutOfRange) {
+                std::cerr << "partition " << fetched.partition << ": skipping from offset " << position->offset
+                          << " to " << fetched.start_offset << ", deleted meanwhile\n";
+                position->offset = fetched.start_offset;
+                continue;
+            }
+            if (fetched.error != ErrorCode::kNone) {
+                throw Error(fetched.error, "partition " + std::to_string(fetched.partition) + ": " +
+                                               std::string(error_name(fetched.error)));
+            }
+            for (const Record& record : decode_records(fetched.records)) {
+                if (rule.stop()) break;
+                print(fetched.partition, record, with_details);
+                position->offset = record.offset + 1;
+                rule.count_message();
+            }
+        }
+        flush_output();
+        // Ask for a different partition first each time, so that a busy one
+        // cannot crowd out the others.
+        std::rotate(request.positions.begin(), request.positions.begin() + 1, request.positions.end());
+    }
+    return 0;
+}
+
+int consume(const client::ClientOptions& options, const std::string& topic, const Arguments& arguments) {
+    stop_on_signals();
+    const std::optional<std::string> group = arguments.text("--group");
+    if (!group) return consume_all(options, topic, arguments);
+    client::ConsumerOptions consumer_options;
+    consumer_options.client = options;
+    consumer_options.group = *group;
+    consumer_options.topic = topic;
+    return consume_group(std::move(consumer_options), arguments);
+}
+
 int run(int argc, char** argv) {
     const Arguments arguments(argc, argv);
     if (arguments.has("--help")) {
@@ -311,6 +516,11 @@ int run(int argc, char** argv) {
     if (is({"topic", "list"}, 0)) return topic_list(broker);
     if (is({"topic", "describe"}, 1)) return topic_describe(broker, words[2]);
     if (is({"produce"}, 1, {"--key-separator"})) return produce(options, words[1], arguments);
+    if (is({"consume"}, 1,
+           {"--group", "--member", "--from-beginning", "--max-messages", "--exit-when-idle", "--fail-if-contains",
+            "--details"})) {
+        return consume(options, words[1], arguments);
+    }
     throw UsageError("unknown command '" + words.front() + (words.size() > 1 ? " " + words[1] : "") + "'");
 }
 
