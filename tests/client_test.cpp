@@ -1,0 +1,265 @@
+#include "client/client.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <set>
+
+#include "test_broker.h"
+
+using namespace mk;
+using namespace mk::client;
+using namespace mk::test;
+using namespace std::chrono_literals;
+
+namespace {
+
+UniqueFd listen_anywhere(uint16_t& port) {
+    UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof address;
+    if (::bind(fd.get(), reinterpret_cast<sockaddr*>(&address), size) != 0 || ::listen(fd.get(), 16) != 0 ||
+        ::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+        throw_errno("listen");
+    }
+    port = ntohs(address.sin_port);
+    return fd;
+}
+
+// Nothing listens here: it was free a moment ago and is not handed out again soon.
+uint16_t unused_port() {
+    uint16_t port = 0;
+    listen_anywhere(port);
+    return port;
+}
+
+const std::string kHangUp = "<hang up>";
+const std::string kSilence = "<silence>";
+
+// Stands in for a broker that misbehaves. The script gets every request (its
+// header and body) and says which bytes to send back.
+class FakeBroker {
+public:
+    using Script = std::function<std::string(const protocol::RequestHeader&, ByteReader&)>;
+
+    explicit FakeBroker(Script script) : script_(std::move(script)), listener_(listen_anywhere(port_)) {
+        thread_ = std::thread([this] { serve(); });
+    }
+    ~FakeBroker() {
+        stopping_ = true;
+        thread_.join();
+    }
+
+    ClientOptions client_options() const {
+        ClientOptions options;
+        options.port = port_;
+        options.request_timeout = 10s;
+        return options;
+    }
+
+private:
+    bool readable(int fd) {
+        while (!stopping_) {
+            pollfd p{fd, POLLIN, 0};
+            if (::poll(&p, 1, 10) > 0) return true;
+        }
+        return false;
+    }
+
+    std::string receive(int fd, size_t size) {
+        std::string data(size, '\0');
+        size_t have = 0;
+        while (have < size && readable(fd)) {
+            const ssize_t got = ::recv(fd, data.data() + have, size - have, 0);
+            if (got <= 0) break;
+            have += static_cast<size_t>(got);
+        }
+        data.resize(have);
+        return data;
+    }
+
+    void serve() {
+        while (readable(listener_.get())) {
+            const UniqueFd peer(::accept(listener_.get(), nullptr, nullptr));
+            while (true) {
+                const std::string size = receive(peer.get(), 4);
+                if (size.size() < 4) break;
+                const std::string frame = receive(peer.get(), load_le<uint32_t>(size.data()));
+                ByteReader r(frame);
+                const auto header = protocol::RequestHeader::decode(r);
+                const std::string answer = script_(header, r);
+                if (answer == kHangUp) break;
+                if (answer == kSilence) continue;
+                if (::send(peer.get(), answer.data(), answer.size(), MSG_NOSIGNAL) < 0) break;
+            }
+        }
+    }
+
+    Script script_;
+    uint16_t port_ = 0;
+    UniqueFd listener_;
+    std::atomic<bool> stopping_{false};
+    std::thread thread_;
+};
+
+template <typename F>
+std::string connection_error_of(F&& action) {
+    try {
+        action();
+    } catch (const ConnectionError& e) {
+        return e.what();
+    }
+    return "<no connection error>";
+}
+
+std::string fetch_frame(uint32_t id, uint32_t partition, uint64_t end_offset, const std::string& records) {
+    ByteWriter w;
+    w.num<uint32_t>(0);
+    protocol::ResponseHeader{id, ErrorCode::kNone}.encode(w);
+    w.num<uint32_t>(1);
+    protocol::FetchedPartition{partition, ErrorCode::kNone, 0, end_offset, ""}.encode_without_records(
+        w, static_cast<uint32_t>(records.size()));
+    w.raw(records);
+    protocol::finish_frame(w);
+    return w.take();
+}
+
+std::string joined_frame(uint32_t id, uint64_t offset, uint32_t attempts) {
+    protocol::JoinGroupResponse joined;
+    joined.assignments = {{0, offset, attempts}};
+    return protocol::response_frame(id, joined);
+}
+
+std::string encoded(uint64_t offset, const std::string& value) {
+    Record record = make_record(value);
+    record.offset = offset;
+    std::string bytes;
+    encode_record(bytes, record);
+    return bytes;
+}
+
+BrokerOptions fast(const std::filesystem::path& dir) {
+    BrokerOptions options = TestBroker::options_for(dir);
+    options.log.fsync = FsyncMode::kNever;
+    return options;
+}
+
+std::vector<Record> read_partition(Client& client, const std::string& topic, uint32_t partition) {
+    std::vector<Record> all;
+    protocol::FetchRequest request;
+    request.topic = topic;
+    request.max_bytes = 1 << 20;
+    request.positions = {{partition, 0}};
+    const uint64_t end = client.list_offsets(topic, partition).end_offset;
+    while (all.size() < end) {
+        const auto response = client.fetch(request);
+        for (Record& record : decode_records(response.partitions.at(0).records)) all.push_back(std::move(record));
+        request.positions[0].offset = all.size();
+    }
+    return all;
+}
+
+std::vector<std::string> values_of(const std::vector<Record>& records) {
+    std::vector<std::string> values;
+    for (const Record& record : records) values.push_back(record.value);
+    return values;
+}
+
+class ClientTest : public testing::Test {
+protected:
+    ClientTest() : broker_(std::make_unique<TestBroker>(fast(dir_.path()))) {}
+
+    TempDir dir_;
+    std::unique_ptr<TestBroker> broker_;
+};
+
+}  // namespace
+
+TEST_F(ClientTest, EveryAdministrativeCall) {
+    Client client = broker_->client();
+    client.ping();
+    client.create_topic("orders", {3, 7, 20});
+    client.create_topic("plain");
+    EXPECT_EQ(client.list_topics().size(), 2u);
+    EXPECT_EQ(client.describe_topic("orders").config, (protocol::TopicConfig{3, 7, 20}));
+    EXPECT_EQ(client.describe_topic("plain").config, protocol::TopicConfig{});
+
+    EXPECT_EQ(client.produce("orders", 2, {make_record("a"), make_record("b")}), 0u);
+    EXPECT_EQ(client.produce("orders", 2, {make_record("c")}), 2u);
+    EXPECT_EQ(client.list_offsets("orders", 2).end_offset, 3u);
+    EXPECT_EQ(client.list_offsets("orders", 0).end_offset, 0u);
+    EXPECT_EQ(client.describe_group("nobody", "orders").partitions.size(), 3u);
+}
+
+TEST_F(ClientTest, RefusalsCarryTheReasonAndKeepTheConnection) {
+    Client client = broker_->client();
+    EXPECT_EQ(error_of([&] { client.describe_topic("missing"); }), ErrorCode::kUnknownTopic);
+    client.create_topic("t");
+    protocol::JoinGroupRequest join;
+    join.group = "g";
+    join.topic = "t";
+    client.join_group(join);
+    try {
+        client.create_topic("t");
+        FAIL() << "expected an error";
+    } catch (const Error& e) {
+        EXPECT_EQ(e.code(), ErrorCode::kTopicExists);
+        EXPECT_THAT(e.what(), testing::HasSubstr("t"));
+    }
+    EXPECT_EQ(error_of([&] { client.produce("t", 9, {make_record("x")}); }), ErrorCode::kInvalidArgument);
+    // Only the connection that joined may commit, so this one is still the same.
+    protocol::CommitRequest commit;
+    commit.group = "g";
+    commit.topic = "t";
+    EXPECT_NO_THROW(client.commit(commit));
+}
+
+TEST_F(ClientTest, ReconnectsAfterTheBrokerRestarts) {
+    Client client = broker_->client();
+    client.create_topic("t");
+    const uint16_t port = broker_->port();
+    broker_.reset();
+    EXPECT_NE(connection_error_of([&] { client.ping(); }), "<no connection error>");
+    EXPECT_THAT(connection_error_of([&] { client.ping(); }), testing::HasSubstr("cannot connect to 127.0.0.1"));
+    broker_ = std::make_unique<TestBroker>(fast(dir_.path()), port);
+    EXPECT_EQ(client.describe_topic("t").name, "t");
+}
+
+TEST_F(ClientTest, LargeMessagesBothWays) {
+    Client client = broker_->client();
+    client.create_topic("t");
+    const std::string big(1'000'000, 'b');
+    for (int i = 0; i < 5; ++i) client.produce("t", 0, {make_record(big, std::to_string(i))});
+    const std::vector<Record> all = read_partition(client, "t", 0);
+    ASSERT_EQ(all.size(), 5u);
+    for (size_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(all[i].key, std::to_string(i));
+        EXPECT_TRUE(all[i].value == big);  // EXPECT_EQ would print a megabyte
+    }
+    EXPECT_EQ(error_of([&] { client.produce("t", 0, {make_record(std::string(2'000'000, 'x'))}); }),
+              ErrorCode::kMessageTooLarge);
+    EXPECT_NO_THROW(client.ping());
+}
+
+TEST_F(ClientTest, ALongPollMayTakeLongerThanTheRequestTimeout) {
+    ClientOptions options = broker_->client_options();
+    options.request_timeout = 1s;
+    Client client(options);
+    client.create_topic("t");
+    protocol::FetchRequest request;
+    request.topic = "t";
+    request.max_wait_ms = 1500;
+    request.max_bytes = 1000;
+    request.positions = {{0, 0}};
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(client.fetch(request).partitions.at(0).records.empty());
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 1500ms);
+}
