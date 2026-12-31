@@ -25,6 +25,7 @@ find_package(Threads REQUIRED)
 
 add_library(mk_storage STATIC
   src/common/crc32c.cpp
-  src/common/error.cpp)
+  src/common/error.cpp
+  src/common/file.cpp)
 target_include_directories(mk_storage PUBLIC src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mk_storage PUBLIC Threads::Threads)
