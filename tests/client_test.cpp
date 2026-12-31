@@ -424,3 +424,109 @@ TEST_F(ProducerTest, FlushSendsTheRestOnce) {
     { Producer("t", producer_options()).send("dropped with its producer"); }
     EXPECT_EQ(client.list_offsets("t", 0).end_offset, 1u);
 }
+
+TEST_F(ProducerTest, KeepsTryingWhileTheBrokerRestarts) {
+    broker_->client().create_topic("t");
+    ProducerOptions options = producer_options();
+    options.retries = 12;
+    Producer producer("t", options);
+    producer.send("before");
+    producer.flush();
+    const uint16_t port = broker_->port();
+    broker_.reset();
+    std::thread restart([&] {
+        std::this_thread::sleep_for(100ms);
+        broker_ = std::make_unique<TestBroker>(fast(dir_.path()), port);
+    });
+    producer.send("after");
+    producer.flush();
+    restart.join();
+    EXPECT_EQ(producer.confirmed(), 2u);
+    Client client = broker_->client();
+    EXPECT_EQ(values_of(read_partition(client, "t", 0)), (std::vector<std::string>{"before", "after"}));
+}
+
+TEST_F(ProducerTest, GivingUpKeepsTheMessagesForAnotherTry) {
+    broker_->client().create_topic("t", {2, 5, 1000});
+    ProducerOptions options = producer_options();
+    options.retries = 1;
+    options.batch_records = 2;
+    Producer producer("t", options);
+    producer.send("0");
+    producer.send("1");
+    producer.flush();
+    const uint16_t port = broker_->port();
+    broker_.reset();
+    int failed_sends = 0;
+    for (int i = 2; i < 10; ++i) {
+        failed_sends += connection_error_of([&] { producer.send(std::to_string(i)); }) != "<no connection error>";
+    }
+    EXPECT_GT(failed_sends, 0);
+    EXPECT_NE(connection_error_of([&] { producer.flush(); }), "<no connection error>");
+    EXPECT_EQ(producer.confirmed(), 2u);
+
+    broker_ = std::make_unique<TestBroker>(fast(dir_.path()), port);
+    producer.flush();
+    EXPECT_EQ(producer.confirmed(), 10u);
+    Client client = broker_->client();
+    EXPECT_EQ(values_of(read_partition(client, "t", 0)), (std::vector<std::string>{"0", "2", "4", "6", "8"}));
+    EXPECT_EQ(values_of(read_partition(client, "t", 1)), (std::vector<std::string>{"1", "3", "5", "7", "9"}));
+}
+
+TEST_F(ProducerTest, MessagesSentBeforeTheBrokerIsUpAreKept) {
+    broker_->client().create_topic("t");
+    const uint16_t port = broker_->port();
+    ProducerOptions options = producer_options();
+    options.retries = 0;
+    broker_.reset();
+    Producer producer("t", options);
+    EXPECT_NE(connection_error_of([&] { producer.send("early"); }), "<no connection error>");
+    broker_ = std::make_unique<TestBroker>(fast(dir_.path()), port);
+    producer.send("late");
+    producer.flush();
+    Client client = broker_->client();
+    EXPECT_EQ(values_of(read_partition(client, "t", 0)), (std::vector<std::string>{"early", "late"}));
+}
+
+TEST_F(ProducerTest, RefusalsAreNotRetriedAndDoNotHoldUpOtherPartitions) {
+    ProducerOptions options = producer_options();
+    options.retry_backoff = 1h;  // a retry would never come back
+    EXPECT_EQ(error_of([&] { Producer("missing", options).send("x"); }), ErrorCode::kUnknownTopic);
+
+    Client client = broker_->client();
+    client.create_topic("t", {2, 5, 1000});
+    options.batch_bytes = 100'000'000;
+    Producer producer("t", options);
+    producer.send(std::string(2'000'000, 'x'));  // partition 0: larger than the broker allows
+    producer.send("fine");                       // partition 1
+    EXPECT_EQ(error_of([&] { producer.flush(); }), ErrorCode::kMessageTooLarge);
+    EXPECT_EQ(producer.confirmed(), 1u);
+    EXPECT_EQ(client.list_offsets("t", 1).end_offset, 1u);
+}
+
+// The broker saved the batch but its answer got lost. The producer cannot know
+// that and sends it again: at-least-once.
+TEST(ProducerErrors, LostAnswerIsRetriedAndCountedOnce) {
+    std::mutex mutex;
+    std::vector<std::vector<Record>> batches;
+    const FakeBroker broker([&](const protocol::RequestHeader& h, ByteReader& r) {
+        if (h.api == protocol::Api::kDescribeTopic) {
+            return protocol::response_frame(h.correlation_id, protocol::TopicInfo{"t", {}});
+        }
+        std::lock_guard lock(mutex);
+        batches.push_back(protocol::ProduceRequest::decode(r).records);
+        if (batches.size() == 1) return kHangUp;
+        return protocol::response_frame(h.correlation_id, protocol::ProduceResponse{0});
+    });
+    ProducerOptions options;
+    options.client = broker.client_options();
+    options.retry_backoff = 1ms;
+    Producer producer("t", options);
+    producer.send("a");
+    producer.send("b");
+    producer.flush();
+    EXPECT_EQ(producer.confirmed(), 2u);
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(batches.size(), 2u);
+    EXPECT_EQ(batches[0], batches[1]);
+}
