@@ -145,3 +145,56 @@ TEST(TopicManager, MissingPartitionFolderStopsTheStart) {
     EXPECT_EQ(error_of([&] { TopicManager(dir.path(), fast()); }), ErrorCode::kCorruptData);
     EXPECT_FALSE(fs::exists(dir.path() / "orders" / "1"));
 }
+
+TEST(TopicManager, DeadLetterTopicIsMadeOnceAndNeverGivesUp) {
+    const TempDir dir;
+    const std::string longest(200, 'a');
+    {
+        TopicManager topics(dir.path(), fast());
+        const auto source = topics.create(longest, {4, 3, 20});
+        const auto dead = topics.dead_letter_topic_for(*source);
+        EXPECT_EQ(dead->name, longest + ".dlq");
+        EXPECT_EQ(dead->config, (protocol::TopicConfig{4, 0, 20}));
+        EXPECT_TRUE(is_dead_letter_topic(dead->name));
+        EXPECT_FALSE(is_dead_letter_topic(source->name));
+        EXPECT_EQ(topics.dead_letter_topic_for(*source), dead);
+    }
+    EXPECT_EQ(TopicManager(dir.path(), fast()).all().size(), 2u);
+}
+
+TEST(TopicManager, AnExistingDeadLetterTopicIsUsedAsItIs) {
+    const TempDir dir;
+    TopicManager topics(dir.path(), fast());
+    const auto mine = topics.create("orders.dlq", {1, 5, 10});
+    EXPECT_EQ(topics.dead_letter_topic_for(*topics.create("orders", {4, 5, 10})), mine);
+}
+
+TEST(TopicManager, ManyThreadsCreatingTheSameTopicsGetOneEach) {
+    const TempDir dir;
+    TopicManager topics(dir.path(), fast());
+    const auto source = topics.create("source", {});
+    std::atomic<int> created{0};
+    std::atomic<int> refused{0};
+    std::mutex mutex;
+    std::set<const Topic*> dead;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 10; ++i) {
+                const std::string name = "topic-" + std::to_string(i);
+                const ErrorCode result = error_of([&] { topics.create(name, {}); });
+                ++(result == ErrorCode::kNone ? created : refused);
+                EXPECT_EQ(topics.get(name)->name, name);
+                topics.all();
+            }
+            const auto topic = topics.dead_letter_topic_for(*source);
+            std::lock_guard lock(mutex);
+            dead.insert(topic.get());
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(created, 10);
+    EXPECT_EQ(refused, 50);
+    EXPECT_EQ(dead.size(), 1u);
+    EXPECT_EQ(topics.all().size(), 12u);
+}
