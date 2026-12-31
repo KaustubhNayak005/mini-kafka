@@ -153,8 +153,10 @@ void Log::sync_through(uint64_t offset) {
     // started meanwhile, seal() flushed the same file and may have been told
     // about our failure instead of us.
     throw_if_failed_locked();
-    synced_offset_.store(end.offset, std::memory_order_release);
     set_readable_locked(end);
+    // Last, because it lets other appends return without taking the lock, and
+    // what they have confirmed must be readable by then.
+    synced_offset_.store(end.offset, std::memory_order_release);
 }
 
 void Log::flush() {
@@ -228,8 +230,8 @@ size_t Log::enforce_retention(int64_t now) {
         const Mark end = end_mark_locked();
         if (end.position > 0 && readable_.offset == end.offset && too_old(*segments_.back())) {
             roll_locked();
-            synced_offset_.store(end.offset, std::memory_order_release);
             set_readable_locked(end_mark_locked());
+            synced_offset_.store(end.offset, std::memory_order_release);
         }
 
         uint64_t total = 0;

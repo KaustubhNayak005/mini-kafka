@@ -160,3 +160,20 @@ TEST_F(DiskFault, AFailedFlushIsNotMissedWhenASegmentEndsAtTheSameTime) {
     EXPECT_EQ(second, ErrorCode::kStorage);
     EXPECT_EQ(log.end_offset(), 1u) << "nobody may read what was never saved";
 }
+
+TEST_F(DiskFault, AConfirmedMessageCanBeReadAtOnce) {
+    on_fdatasync = [](int) { return 0; };  // a very fast disk makes the race likely
+    Log log(dir_.path(), options(FsyncMode::kAlways, 1 << 20));
+    std::atomic<int> too_early{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 4000; ++i) {
+                const uint64_t offset = append(log, 20);
+                if (log.end_offset() <= offset) ++too_early;
+            }
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(too_early, 0);
+}
