@@ -417,3 +417,61 @@ TEST(LogErrors, ImpossibleOptionsAreRefused) {
     options.segment_bytes = 0;
     EXPECT_EQ(error_of([&] { Log log(dir.path(), options); }), ErrorCode::kInvalidArgument);
 }
+
+class LogConcurrency : public testing::TestWithParam<FsyncMode> {};
+
+TEST_P(LogConcurrency, WritersReadersAndRetentionTogether) {
+    const TempDir dir;
+    LogOptions options = small_segments(4000);
+    options.fsync = GetParam();
+    Log log(dir.path(), options);
+
+    constexpr int kWriters = 4;
+    constexpr int kEach = 250;
+    std::atomic<bool> done{false};
+    std::vector<std::thread> threads;
+    std::vector<std::vector<uint64_t>> offsets(kWriters);
+    for (int w = 0; w < kWriters; ++w) {
+        threads.emplace_back([&, w] {
+            for (int i = 0; i < kEach; ++i) {
+                std::vector<Record> batch{make_record(std::to_string(w) + ":" + std::to_string(i)), make_record("pad")};
+                const uint64_t base = log.append(batch);
+                EXPECT_LE(base + 2, log.end_offset());  // answered means visible
+                offsets[static_cast<size_t>(w)].push_back(base);
+            }
+        });
+    }
+    std::atomic<int> reads{0};
+    for (int r = 0; r < 2; ++r) {
+        threads.emplace_back([&] {
+            while (!done) {
+                const std::vector<Record> seen = read_all(log, 0);
+                for (size_t i = 0; i < seen.size(); ++i) EXPECT_EQ(seen[i].offset, i);
+                ++reads;
+            }
+        });
+    }
+    threads.emplace_back([&] {
+        while (!done) {
+            log.flush();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    for (size_t i = 0; i < kWriters; ++i) threads[i].join();
+    done = true;
+    for (size_t i = kWriters; i < threads.size(); ++i) threads[i].join();
+
+    EXPECT_GT(reads.load(), 0);
+    const std::vector<Record> all = read_all(log, 0);
+    ASSERT_EQ(all.size(), static_cast<size_t>(kWriters * kEach * 2));
+    for (int w = 0; w < kWriters; ++w) {
+        for (int i = 0; i < kEach; ++i) {
+            const uint64_t at = offsets[static_cast<size_t>(w)][static_cast<size_t>(i)];
+            EXPECT_EQ(all[at].value, std::to_string(w) + ":" + std::to_string(i));
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(EveryFsyncMode, LogConcurrency,
+                         testing::Values(FsyncMode::kAlways, FsyncMode::kInterval, FsyncMode::kNever),
+                         [](const auto& mode) { return std::string(fsync_mode_name(mode.param)); });
