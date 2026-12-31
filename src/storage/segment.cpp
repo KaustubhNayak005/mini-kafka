@@ -101,6 +101,15 @@ std::shared_ptr<Segment> Segment::recover(const std::filesystem::path& dir, uint
                                           uint32_t index_interval) {
     std::shared_ptr<Segment> segment(new Segment(dir, base_offset, index_interval));
     segment->log_fd_ = open_file(segment->log_path_, O_RDWR);
+    // After a failed flush Linux may still hold data in memory that never
+    // reached the disk, marked as saved. Let go of it, so that the check below
+    // sees what the disk really has.
+    try {
+        sync_file(segment->log_fd_.get());
+    } catch (const Error&) {
+        // Then the check will find out what is missing.
+    }
+    ::posix_fadvise(segment->log_fd_.get(), 0, 0, POSIX_FADV_DONTNEED);
     const uint64_t found = file_size(segment->log_fd_.get());
     segment->size_ = found;
     segment->rebuild_index();
