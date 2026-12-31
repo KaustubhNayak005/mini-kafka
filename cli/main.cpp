@@ -1,8 +1,11 @@
 // minikafka: talk to a broker from the command line.
 
+#include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -20,6 +23,8 @@
 #include <vector>
 
 #include "client/client.h"
+#include "client/producer.h"
+#include "common/file.h"
 
 namespace {
 
@@ -41,6 +46,9 @@ Usage: minikafka [--host HOST] [--port PORT] COMMAND
                                 each further one (default 1000)
   topic list                    List all topics
   topic describe NAME           Settings and offsets of one topic
+
+  produce TOPIC                 Send every line of standard input as a message
+      --key-separator TEXT      The part of a line before TEXT is the key
 
 HOST defaults to 127.0.0.1 and PORT to 9092.
 Exit status: 0 = fine, 1 = something failed, 2 = the command was wrong.
@@ -140,6 +148,52 @@ void print_table(const std::vector<std::vector<std::string>>& rows) {
     }
 }
 
+// Reads standard input line by line and can tell whether more is ready now.
+class LineReader {
+public:
+    bool next(std::string& line) {
+        while (true) {
+            const size_t end = buffer_.find('\n', start_);
+            if (end != std::string::npos) {
+                line.assign(buffer_, start_, end - start_);
+                start_ = end + 1;
+                return true;
+            }
+            buffer_.erase(0, start_);
+            start_ = 0;
+            if (finished_) {
+                line = std::move(buffer_);  // the last line may lack its newline
+                buffer_.clear();
+                return !line.empty();
+            }
+            fill();
+        }
+    }
+
+    bool more_is_ready() const {
+        if (buffer_.find('\n', start_) != std::string::npos) return true;
+        pollfd p{STDIN_FILENO, POLLIN, 0};
+        return ::poll(&p, 1, 0) != 0;
+    }
+
+private:
+    void fill() {
+        const size_t have = buffer_.size();
+        buffer_.resize(have + 64 * 1024);
+        ssize_t got = 0;
+        do {
+            got = ::read(STDIN_FILENO, buffer_.data() + have, buffer_.size() - have);
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) throw_errno("read standard input");
+        buffer_.resize(have + static_cast<size_t>(got));
+        finished_ = got == 0;
+    }
+
+    std::string buffer_;
+    size_t start_ = 0;
+    bool finished_ = false;
+};
+
 int ping(client::Client& broker) {
     const auto start = Clock::now();
     broker.ping();
@@ -183,6 +237,44 @@ int topic_describe(client::Client& broker, const std::string& name) {
     return 0;
 }
 
+int produce(const client::ClientOptions& options, const std::string& topic, const Arguments& arguments) {
+    const std::optional<std::string> separator = arguments.text("--key-separator");
+    if (separator && separator->empty()) throw UsageError("--key-separator must not be empty");
+
+    client::ProducerOptions producer_options;
+    producer_options.client = options;
+    client::Producer producer(topic, producer_options);
+    LineReader input;
+    std::string line;
+    uint64_t line_number = 0;
+    std::string problem;
+    try {
+        while (input.next(line)) {
+            ++line_number;
+            std::string key;
+            if (separator) {
+                const size_t at = line.find(*separator);
+                if (at == std::string::npos) {
+                    problem = "line " + std::to_string(line_number) + " has no '" + *separator + "'";
+                    break;
+                }
+                key = line.substr(0, at);
+                line.erase(0, at + separator->size());
+            }
+            producer.send(line, key);
+            // Typed by hand or trickling in: do not wait for a full batch.
+            if (!input.more_is_ready()) producer.flush();
+        }
+        producer.flush();
+    } catch (...) {
+        std::cerr << "saved " << producer.confirmed() << " messages before the problem\n";
+        throw;
+    }
+    std::cerr << "saved " << producer.confirmed() << (producer.confirmed() == 1 ? " message\n" : " messages\n");
+    if (!problem.empty()) throw std::runtime_error(problem + "; stopped there");
+    return 0;
+}
+
 int run(int argc, char** argv) {
     const Arguments arguments(argc, argv);
     if (arguments.has("--help")) {
@@ -218,6 +310,7 @@ int run(int argc, char** argv) {
     }
     if (is({"topic", "list"}, 0)) return topic_list(broker);
     if (is({"topic", "describe"}, 1)) return topic_describe(broker, words[2]);
+    if (is({"produce"}, 1, {"--key-separator"})) return produce(options, words[1], arguments);
     throw UsageError("unknown command '" + words.front() + (words.size() > 1 ? " " + words[1] : "") + "'");
 }
 
