@@ -211,3 +211,100 @@ TEST_F(GroupTest, CountingStartsAgainForTheNextMessage) {
     EXPECT_EQ(nack(1, 3).attempts, 1u);  // and 1 and 2 are done
     EXPECT_EQ(describe().committed, 3u);
 }
+
+TEST_F(GroupTest, GivesUpAfterMaxAttemptsAndKeepsTheMessage) {
+    topics_->create("orders", {2, 3, 10});
+    fill("orders", 1, 4);
+    join(1);
+    nack(1, 2, "first", 1);
+    restart();  // the count survives this
+    join(1);
+    nack(1, 2, "second", 1);
+    const NackResponse last = nack(1, 2, std::string(5000, 'e'), 1);
+    EXPECT_TRUE(last.dead_lettered);
+    EXPECT_EQ(last.attempts, 3u);
+    EXPECT_EQ(last.dead_letter_topic, "orders.dlq");
+    EXPECT_EQ(describe(1).committed, 3u);
+    EXPECT_EQ(describe(1).attempts, 0u);
+
+    const std::vector<Record> dead = dead_letters(1);
+    ASSERT_EQ(dead.size(), 1u);
+    EXPECT_EQ(dead[0].value, "m2");
+    EXPECT_EQ(dead[0].key, "key");
+    EXPECT_EQ(dead[0].headers, (std::vector<Header>{{"trace", "abc"},
+                                                    {"x-original-topic", "orders"},
+                                                    {"x-original-partition", "1"},
+                                                    {"x-original-offset", "2"},
+                                                    {"x-group", "g"},
+                                                    {"x-attempts", "3"},
+                                                    {"x-error", std::string(1000, 'e')}}));
+}
+
+TEST_F(GroupTest, OneAttemptMeansNoRetry) {
+    topics_->create("orders", {1, 1, 10});
+    fill("orders", 0, 1);
+    join(1);
+    EXPECT_TRUE(nack(1, 0).dead_lettered);
+    EXPECT_EQ(describe().lag(), 0u);
+}
+
+TEST_F(GroupTest, DeadLettersAreNeverDeadLetteredAgain) {
+    topics_->create("orders", {1, 1, 10});
+    fill("orders", 0, 1);
+    join(1);
+    nack(1, 0);
+    groups_->join(1, {"g", "orders.dlq", 0, 1});
+    for (int i = 0; i < 10; ++i) EXPECT_FALSE(nack(1, 0, "still broken", 0, "orders.dlq").dead_lettered);
+    EXPECT_EQ(dead_letters().size(), 1u);
+    EXPECT_EQ(topics_->find("orders.dlq.dlq"), nullptr);
+
+    // Even if somebody created the topic themselves with a limit.
+    topics_->create("own.dlq", {1, 2, 10});
+    fill("own.dlq", 0, 1);
+    groups_->join(1, {"g", "own.dlq", 0, 1});
+    for (int i = 0; i < 5; ++i) EXPECT_FALSE(nack(1, 0, "x", 0, "own.dlq").dead_lettered);
+}
+
+TEST_F(GroupTest, SmallerDeadLetterTopicTakesEveryPartition) {
+    topics_->create("orders.dlq", {2, 5, 10});
+    topics_->create("orders", {5, 1, 10});
+    fill("orders", 4, 1);
+    join(1);
+    EXPECT_TRUE(nack(1, 0, "x", 4).dead_lettered);
+    EXPECT_EQ(dead_letters(0).size(), 1u);
+}
+
+// The broker dies after saving the dead letter but before noting that the
+// group has moved on. The message may appear twice, but must not disappear.
+TEST_F(GroupTest, CrashInTheMiddleOfDeadLetteringDuplicatesButNeverLoses) {
+    topics_->create("orders", {1, 2, 10});
+    fill("orders", 0, 2);
+    join(1);
+    nack(1, 0);
+    const std::string before = read_file(dir_.path() / "offsets.log");
+    EXPECT_TRUE(nack(1, 0).dead_lettered);
+    close();
+    write_file(dir_.path() / "offsets.log", before);  // the last step never happened
+    open();
+
+    const auto a = join_full(1).assignments.at(0);
+    EXPECT_EQ(a.offset, 0u);
+    EXPECT_EQ(a.attempts, 1u);
+    EXPECT_TRUE(nack(1, 0).dead_lettered);
+    EXPECT_EQ(join_full(1).assignments.at(0).offset, 1u);
+    const std::vector<Record> dead = dead_letters();
+    ASSERT_EQ(dead.size(), 2u);
+    EXPECT_EQ(dead[0].value, "m0");
+    EXPECT_EQ(dead[1].value, "m0");
+}
+
+TEST_F(GroupTest, IfTheDeadLetterCannotBeSavedTheMessageStays) {
+    topics_->create("orders", {1, 1, 10});
+    fill("orders", 0, 2);
+    fs::create_directories(dir_.path() / "topics" / "orders.dlq" / "in the way");
+    join(1);
+    EXPECT_EQ(error_of([&] { nack(1, 0); }), ErrorCode::kStorage);
+    EXPECT_EQ(join_full(1).assignments.at(0).offset, 0u);
+    fs::remove_all(dir_.path() / "topics" / "orders.dlq");
+    EXPECT_TRUE(nack(1, 0).dead_lettered);
+}
