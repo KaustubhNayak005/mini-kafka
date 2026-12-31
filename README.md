@@ -67,6 +67,33 @@ consumer.run([](const mk::client::Message& message) {
 }, stop);
 ```
 
+## How it works
+
+```mermaid
+flowchart LR
+    P[Producers] -->|TCP| N
+    C[Consumers] -->|TCP| N
+    subgraph Broker
+        N[Network thread<br/>epoll] --> W[Worker threads]
+        W --> T[Topics and partitions]
+        W --> G[Consumer groups<br/>retries, dead letters]
+    end
+    T --> L[(Log segments<br/>+ sparse index)]
+    G --> O[(Committed offsets)]
+```
+
+Every partition is a folder of segment files. A record is a length, a CRC32C checksum and the message, and looks the same on disk and on the network. After a crash, the broker checks the last segment record by record and cuts it off at the first incomplete one.
+
+| Folder | |
+|---|---|
+| [`src/storage`](src/storage) | the log: records, segments, index, recovery, retention |
+| [`src/network`](src/network) | epoll loop, worker threads, `sendfile`, long polling |
+| [`src/protocol`](src/protocol) | the binary protocol |
+| [`src/broker`](src/broker) | topics, consumer groups, retries, dead letters |
+| [`client`](client), [`cli`](cli), [`bench`](bench) | client library, command-line tool, benchmark |
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the reasons for it, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes every byte.
+
 ## License
 
 [MIT](LICENSE)
