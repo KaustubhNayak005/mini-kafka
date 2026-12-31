@@ -76,6 +76,8 @@ public:
     void wake();  // safe from any thread: check the waiting requests again
 
     size_t connection_count() const { return connection_count_.load(); }
+    // Memory in use for requests too large to keep a buffer around for.
+    size_t large_buffer_bytes() const { return large_buffer_bytes_.load(); }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -85,7 +87,9 @@ private:
         UniqueFd fd;
         std::string input;
         size_t input_used = 0;  // bytes at the front that are already handled
-        std::string frame;      // the request being handled
+        std::string frame_buffer;
+        std::string_view frame;           // the request being handled, a part of frame_buffer
+        size_t counted_buffer_bytes = 0;  // its share of large_buffer_bytes_
         std::vector<Reply::Chunk> output;
         size_t output_index = 0;      // chunk being sent
         uint64_t output_sent = 0;     // bytes of it already gone
@@ -99,6 +103,7 @@ private:
 
         size_t unread() const { return input.size() - input_used; }
         bool sending() const { return output_index < output.size(); }
+        void drop_input();
     };
 
     struct Finished {
@@ -115,6 +120,8 @@ private:
     void collect_finished();
     void send_output(Connection& c);
     void check_waiting();
+    void after_step(Connection& c);
+    void count_buffers(Connection& c);
     void update_interest(Connection& c);
     void kill(Connection& c);
     void sweep();
@@ -143,6 +150,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::atomic<bool> recheck_waiting_{false};
     std::atomic<size_t> connection_count_{0};
+    std::atomic<size_t> large_buffer_bytes_{0};
 
     WorkerPool workers_;  // last, so that its threads end before the rest goes away
 };

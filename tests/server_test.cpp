@@ -201,6 +201,35 @@ TEST_F(ServerTest, LargeFramesBothWays) {
     EXPECT_EQ(peer.ask("small"), "echo:small");
 }
 
+TEST_F(ServerTest, LargeAndSmallRequestsInOneGo) {
+    Peer peer(start().port());
+    std::string all;
+    std::vector<std::string> bodies;
+    for (const size_t size : {10, 70'000, 0, 65'536, 65'537, 300'000, 5, 1'000'000, 200, 64'000, 64'000, 64'000}) {
+        bodies.emplace_back(size, static_cast<char>('a' + bodies.size()));
+        all += frame_of(bodies.back());
+    }
+    std::thread sender([&] { peer.send(all); });
+    for (const std::string& body : bodies) EXPECT_TRUE(peer.receive() == "echo:" + body) << body.size();
+    sender.join();
+}
+
+TEST_F(ServerTest, IdleClientsKeepNoLargeBuffers) {
+    Server& server = start();
+    std::vector<std::unique_ptr<Peer>> peers;
+    for (int i = 0; i < 5; ++i) {
+        peers.push_back(std::make_unique<Peer>(server.port()));
+        for (const size_t size : {3'000'000, 100'000, 65'000}) {
+            EXPECT_EQ(peers.back()->ask(std::string(size, 'x')).size(), size + 5);
+        }
+    }
+    EXPECT_TRUE(eventually([&] { return server.large_buffer_bytes() == 0; })) << server.large_buffer_bytes();
+    peers[0]->send(frame_of(std::string(3'000'000, 'x')).substr(0, 2'000'000));  // stops half way
+    EXPECT_TRUE(eventually([&] { return server.large_buffer_bytes() >= 2'000'000; }));
+    peers[0]->hang_up();
+    EXPECT_TRUE(eventually([&] { return server.large_buffer_bytes() == 0; })) << server.large_buffer_bytes();
+}
+
 TEST_F(ServerTest, SendsPartsOfFiles) {
     Peer peer(start().port());
     const std::string expected = "[" + contents_ + "|" + contents_.substr(10, 4) + "]";

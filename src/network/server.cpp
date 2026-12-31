@@ -25,7 +25,8 @@ namespace {
 constexpr uint64_t kListenerTag = 0;
 constexpr uint64_t kWakeupTag = 1;
 constexpr size_t kReadChunk = 256 * 1024;
-constexpr size_t kReadAhead = 64 * 1024;  // how much of the next request to take in early
+constexpr size_t kReadAhead = 64 * 1024;    // how much of the next request to take in early
+constexpr size_t kSmallBuffer = 64 * 1024;  // an idle connection may keep buffers up to this size
 constexpr uint64_t kSendfileChunk = 1024 * 1024;
 
 UniqueFd listen_on(const std::string& host, uint16_t port) {
@@ -73,6 +74,10 @@ void tune(int fd) {
     ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
     ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval);
     ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof probes);
+}
+
+void release(std::string& buffer) {
+    std::string().swap(buffer);  // clear() would keep the memory
 }
 
 void watch(int epoll, int operation, int fd, uint32_t events, uint64_t tag) {
@@ -199,7 +204,22 @@ void Server::on_event(Connection& c, uint32_t events) {
     if (events & EPOLLIN) receive(c);
     if (!c.dead && (events & EPOLLOUT)) send_output(c);
     if (!c.dead) start_next(c);
-    if (!c.dead) update_interest(c);
+    if (!c.dead) after_step(c);
+}
+
+// Everything that has to be brought up to date after a connection has moved on.
+void Server::after_step(Connection& c) {
+    count_buffers(c);
+    update_interest(c);
+}
+
+void Server::count_buffers(Connection& c) {
+    size_t bytes = 0;
+    for (const std::string* buffer : {&c.input, &c.frame_buffer}) {
+        if (buffer->capacity() > kSmallBuffer) bytes += buffer->capacity();
+    }
+    large_buffer_bytes_ += bytes - c.counted_buffer_bytes;  // may wrap around, and back
+    c.counted_buffer_bytes = bytes;
 }
 
 // While a request is being handled we take in only a little of the next one.
@@ -244,14 +264,19 @@ void Server::start_next(Connection& c) {
         const auto size = load_le<uint32_t>(front);
         if (size > options_.max_frame_bytes) return kill(c);
         if (have - sizeof(uint32_t) >= size) {
-            c.frame.assign(front + sizeof(uint32_t), size);
-            c.input_used += sizeof(uint32_t) + size;
-            if (c.input_used == c.input.size()) {
-                c.input.clear();
+            const size_t start = c.input_used + sizeof(uint32_t);
+            c.input_used = start + size;
+            if (size > kSmallBuffer) {
+                // Large: hand over the buffer itself instead of a copy.
+                std::string rest = c.input.substr(c.input_used);
+                c.frame_buffer = std::move(c.input);
+                c.frame = std::string_view(c.frame_buffer).substr(start, size);
+                c.input = std::move(rest);
                 c.input_used = 0;
-            } else if (c.input_used > kReadAhead) {
-                c.input.erase(0, c.input_used);
-                c.input_used = 0;
+            } else {
+                c.frame_buffer.assign(c.input, start, size);
+                c.frame = c.frame_buffer;
+                c.drop_input();
             }
             return dispatch(c, true);
         }
@@ -259,11 +284,24 @@ void Server::start_next(Connection& c) {
     if (c.peer_done) kill(c);  // no complete request will ever come
 }
 
+// Removes the handled part of the input, once that is worth the effort.
+void Server::Connection::drop_input() {
+    if (input_used == input.size()) {
+        input.clear();
+        if (input.capacity() > kSmallBuffer) release(input);
+    } else if (input_used > kReadAhead) {
+        input.erase(0, input_used);
+    } else {
+        return;
+    }
+    input_used = 0;
+}
+
 void Server::dispatch(Connection& c, bool may_wait) {
     c.busy = true;
     // The connection cannot be erased while busy is set, and the network
     // thread leaves `frame` alone until the reply is back.
-    workers_.submit([this, id = c.id, frame = std::string_view(c.frame), may_wait] {
+    workers_.submit([this, id = c.id, frame = c.frame, may_wait] {
         Reply reply = handler_.handle(id, frame, may_wait);
         {
             std::lock_guard lock(finished_mutex_);
@@ -299,6 +337,7 @@ void Server::collect_finished() {
             // getting here, so look once more.
             recheck_waiting_ = true;
         } else {
+            if (c.frame_buffer.capacity() > kSmallBuffer) release(c.frame_buffer);
             c.output = std::move(f.reply.chunks);
             c.output_index = 0;
             c.output_sent = 0;
@@ -306,7 +345,7 @@ void Server::collect_finished() {
             send_output(c);
             if (!c.dead && !stopping_) start_next(c);
         }
-        if (!c.dead) update_interest(c);
+        if (!c.dead) after_step(c);
     }
 }
 
@@ -390,6 +429,7 @@ void Server::sweep() {
         const auto it = connections_.find(id);
         if (it == connections_.end() || it->second.busy) continue;  // busy: collect_finished() adds it again
         waiting_.erase(id);
+        large_buffer_bytes_ -= it->second.counted_buffer_bytes;
         connections_.erase(it);
         handler_.disconnected(id);
     }
