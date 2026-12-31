@@ -98,3 +98,48 @@ TEST(Protocol, FetchMessages) {
     EXPECT_EQ(p.partitions[0].end_offset, 9u);
     EXPECT_EQ(p.partitions[0].records, "abc");
 }
+
+TEST(Protocol, GroupMessages) {
+    JoinGroupRequest join;
+    join.group = "billing";
+    join.topic = "orders";
+    join.member_index = 1;
+    join.member_count = 3;
+    EXPECT_EQ(round_trip(join).member_count, 3u);
+
+    JoinGroupResponse joined;
+    joined.assignments = {{1, 10, 0}, {4, 20, 2}};
+    EXPECT_EQ(round_trip(joined).assignments.at(1).attempts, 2u);
+
+    CommitRequest commit;
+    commit.group = "billing";
+    commit.topic = "orders";
+    commit.offset = 77;
+    EXPECT_EQ(round_trip(commit).offset, 77u);
+
+    EXPECT_EQ(round_trip(sample_nack()).reason, "card declined");
+    NackResponse nacked;
+    nacked.attempts = 5;
+    nacked.dead_lettered = true;
+    nacked.dead_letter_topic = "orders.dlq";
+    EXPECT_TRUE(round_trip(nacked).dead_lettered);
+    EXPECT_EQ(round_trip(ListOffsetsResponse{3, 8}).end_offset, 8u);
+}
+
+TEST(Protocol, GroupLag) {
+    DescribeGroupResponse d;
+    DescribeGroupResponse::Partition p;
+    p.start_offset = 10;
+    p.end_offset = 25;
+    EXPECT_EQ(p.lag(), 15u);  // never committed: everything is still to do
+    p.committed = 20;
+    EXPECT_EQ(p.lag(), 5u);
+    p.committed = 3;  // retention deleted messages it had not read
+    EXPECT_EQ(p.lag(), 15u);
+    p.committed = 25;
+    EXPECT_EQ(p.lag(), 0u);
+    d.partitions = {p, {}};
+    const DescribeGroupResponse copy = round_trip(d);
+    EXPECT_EQ(copy.partitions.at(0).committed, 25u);
+    EXPECT_FALSE(copy.partitions.at(1).committed.has_value());
+}
