@@ -120,6 +120,9 @@ std::shared_ptr<Segment> Segment::recover(const std::filesystem::path& dir, uint
     // anyone is told it exists.
     sync_file(segment->log_fd_.get());
     segment->save_index();
+    // The last start may have been interrupted between creating this file and
+    // making its name durable (see create()).
+    sync_dir(dir);
     return segment;
 }
 

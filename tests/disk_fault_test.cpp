@@ -224,3 +224,16 @@ TEST_F(DiskFault, StartsOnAFullDisk) {
     for (int i = 0; i < 30; ++i) append(log, 100);
     EXPECT_EQ(count(log), 60u);
 }
+
+// The last start may have been cut short just after it made a new file, before
+// the folder was saved. Messages in a file that can vanish are not safe.
+TEST_F(DiskFault, RecoveryAlsoSavesTheFolder) {
+    { Log log(dir_.path(), options(FsyncMode::kAlways)); }
+    std::vector<std::string> saved;
+    on_fsync = [&](int fd) -> std::optional<int> {
+        saved.push_back(path_of(fd));
+        return std::nullopt;
+    };
+    const Log log(dir_.path(), options(FsyncMode::kAlways));
+    EXPECT_THAT(saved, testing::Contains(fs::canonical(dir_.path()).string()));
+}
