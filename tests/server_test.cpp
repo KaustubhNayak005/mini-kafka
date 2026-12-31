@@ -295,3 +295,49 @@ TEST_F(ServerTest, ClientLeavingWhileWaitingDoesNotLeaveTheServerSpinning) {
     EXPECT_LT(cpu_seconds() - before, 0.2);
     EXPECT_EQ(handler_->handled, 1);
 }
+
+TEST_F(ServerTest, DisconnectsAreReportedOnceEvenDuringARequest) {
+    Server& server = start();
+    {
+        Peer busy(server.port());
+        busy.send(frame_of("slow") + frame_of("never read"));
+        Peer idle(server.port());
+        ASSERT_TRUE(eventually([&] { return handler_->handled == 1 && server.connection_count() == 2; }));
+    }
+    EXPECT_TRUE(eventually([&] { return handler_->gone == 2; }));
+    EXPECT_TRUE(eventually([&] { return server.connection_count() == 0; }));
+    std::this_thread::sleep_for(20ms);
+    EXPECT_EQ(handler_->gone, 2);
+}
+
+TEST_F(ServerTest, ConnectionLimit) {
+    ServerOptions options;
+    options.max_connections = 2;
+    Server& server = start(options);
+    Peer a(server.port());
+    Peer b(server.port());
+    EXPECT_EQ(a.ask("a"), "echo:a");
+    EXPECT_EQ(b.ask("b"), "echo:b");
+    Peer refused(server.port());
+    EXPECT_EQ(refused.ask("c"), "<closed>");
+    a.hang_up();
+    ASSERT_TRUE(eventually([&] { return server.connection_count() == 1; }));
+    EXPECT_EQ(Peer(server.port()).ask("d"), "echo:d");
+}
+
+TEST_F(ServerTest, ManyClientsAtOnce) {
+    Server& server = start();
+    std::vector<std::future<int>> clients;
+    for (int c = 0; c < 64; ++c) {
+        clients.push_back(std::async(std::launch::async, [&, c] {
+            Peer peer(server.port());
+            int right = 0;
+            for (int i = 0; i < 100; ++i) {
+                const std::string text = std::to_string(c) + "/" + std::to_string(i);
+                right += peer.ask(text) == "echo:" + text;
+            }
+            return right;
+        }));
+    }
+    for (auto& client : clients) EXPECT_EQ(client.get(), 100);
+}
