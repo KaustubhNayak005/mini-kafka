@@ -374,3 +374,62 @@ Stop the broker with Ctrl-C and remove its folder:
 ```bash
 rm -r /tmp/learn
 ```
+
+## Part 3: Reading the code
+
+Read in this order. Each file only needs the ones before it. The tests next to them are the best examples of how something is used.
+
+| | File | Look for | Test |
+|---|---|---|---|
+| 1 | `src/common/bytes.h` | how numbers become bytes, and how a reader never runs past the end | `common_test.cpp` |
+| 2 | `src/common/crc32c.cpp` | start with `crc32c_portable`; skip the table at first | `common_test.cpp` |
+| 3 | `src/storage/record.h`, `record.cpp` | one record: pack, check, unpack | `record_test.cpp` |
+| 4 | `src/storage/segment.h`, `segment.cpp` | `append`, then `recover`, then `find_position` | `log_test.cpp` |
+| 5 | `src/storage/log.h`, `log.cpp` | `append`, `sync_through`, `read` | `log_test.cpp` |
+| 6 | `src/protocol/messages.h` | what can be asked | `protocol_test.cpp` |
+| 7 | `src/network/worker_pool.cpp` | the smallest use of threads: a queue, a lock, a condition variable | |
+| 8 | `src/network/server.cpp` | `run`, then follow one request: `receive`, `start_next`, `dispatch`, `collect_finished`, `send_output` | `server_test.cpp` |
+| 9 | `src/broker/topic_manager.cpp` | topics as folders | `topic_manager_test.cpp` |
+| 10 | `src/broker/offset_store.cpp`, `group_coordinator.cpp` | who is where; retries | `group_coordinator_test.cpp` |
+| 11 | `src/broker/broker.cpp` | everything put together | `broker_test.cpp` |
+| 12 | `client/producer.cpp`, `client/consumer.cpp` | the other side | `client_test.cpp` |
+| 13 | `tests/crash_test.cpp` | how to prove a promise | |
+
+**A good exercise:** choose one function, such as `check_record`. Read its test, delete the function's body, and write it again yourself until the tests pass. You will remember it far better than after reading it five times. `git restore <file>` brings the original back.
+
+## Part 4: Questions you may get in an interview
+
+Cover the answers and try first.
+
+**What happens between "the producer sends" and "the producer gets an answer"?**
+A frame arrives, a worker decodes it, the partition gives the records their offsets and writes them to the end of the active file, waits for fsync if asked to, and the answer goes out.
+
+**How do you know that no confirmed message is lost?**
+The answer is sent only after the write, and in the safe mode after the fsync. Recovery only removes records that are incomplete or damaged. A test kills the real server at random moments and checks every confirmed message. It proves this for a crashed process, not for a power failure.
+
+**Why must a consumer not see a message before it is on the disk?**
+It could act on it. After a power failure the message would be gone, and a different one would get the same offset.
+
+**Why is a failed fsync not simply tried again?**
+Linux may throw the data away after the error and then report success. The second "success" would be a lie.
+
+**Why does the index not need a checksum?**
+It can be rebuilt from the log. Every record found through it contains its own offset, so a wrong entry is noticed.
+
+**Why epoll and also threads?**
+epoll is good at waiting for many connections. It does not help with files, because a slow disk simply blocks. The threads take that part.
+
+**Can a message be delivered twice?**
+Yes, in two ways: the producer sends it again because the answer was lost, or the consumer dies before it commits. Exactly-once would need numbered producers and transactions.
+
+**In which order are the dead letter and the commit written, and why?**
+First the dead letter, flushed to disk, then the commit. A crash in between gives a duplicate. The other way round it would give a loss.
+
+**How would you add a second machine?**
+Followers copy each partition's log, and a message counts as saved when enough of them have it. The hard part is choosing a new leader when one fails; Raft is the usual answer.
+
+**What would you improve first?**
+Automatic assignment in groups, so that the others take over when a consumer fails. Then numbered producers, to avoid duplicates from retries.
+
+**What was the hardest bug?**
+Have your own answer ready. A real one from this project: when a client hung up while its request was parked, the network loop kept that request's deadline. As soon as it had passed, the loop ran without a pause and used a whole processor core. The test is called `ClientLeavingWhileWaitingDoesNotLeaveTheServerSpinning`.
