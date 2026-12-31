@@ -381,3 +381,39 @@ TEST(LogRetention, LeftoverIndexFromAnInterruptedDeleteIsCleanedUp) {
     EXPECT_EQ(files_with(dir.path(), ".index").size(), log.segment_count());
     expect_values(log, log.start_offset(), static_cast<int>(50 - log.start_offset()));
 }
+
+// A full disk must fail the append cleanly and leave the log usable. The limit
+// on file size stands in for the full disk; it needs its own process.
+TEST(LogErrors, FailedWriteIsUndone) {
+    const TempDir dir;
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::signal(SIGXFSZ, SIG_IGN);
+        LogOptions options;
+        options.fsync = FsyncMode::kNever;
+        Log log(dir.path(), options);
+        append_values(log, 0, 3);
+        const rlimit limit{4096, RLIM_INFINITY};
+        if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) ::_exit(10);
+        std::vector<Record> big{make_record(std::string(10'000, 'x'))};
+        if (error_of([&] { log.append(big); }) != ErrorCode::kStorage) ::_exit(11);
+        if (log.end_offset() != 3) ::_exit(12);
+        append_values(log, 3, 5);
+        if (read_all(log, 0).size() != 5) ::_exit(13);
+        ::_exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+    const Log log(dir.path(), {});
+    EXPECT_EQ(log.truncated_bytes(), 0u);
+    expect_values(log, 0, 5);
+}
+
+TEST(LogErrors, ImpossibleOptionsAreRefused) {
+    const TempDir dir;
+    LogOptions options;
+    options.segment_bytes = 0;
+    EXPECT_EQ(error_of([&] { Log log(dir.path(), options); }), ErrorCode::kInvalidArgument);
+}
