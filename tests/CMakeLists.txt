@@ -29,3 +29,8 @@ mk_test(group_coordinator_test mk_broker)
 mk_test(broker_test mk_broker)
 mk_test(client_test mk_broker mk_client)
 mk_test(end_to_end_test mk_broker mk_client)
+
+# Starts the real server program and kills it.
+mk_test(crash_test mk_client)
+target_compile_definitions(crash_test PRIVATE MK_SERVER_PATH="$<TARGET_FILE:minikafka-server>")
+add_dependencies(crash_test minikafka-server)
