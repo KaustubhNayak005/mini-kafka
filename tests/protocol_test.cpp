@@ -143,3 +143,67 @@ TEST(Protocol, GroupLag) {
     EXPECT_EQ(copy.partitions.at(0).committed, 25u);
     EXPECT_FALSE(copy.partitions.at(1).committed.has_value());
 }
+
+TEST(Protocol, CutMessagesAreRefused) {
+    expect_every_cut_refused(sample_produce());
+    expect_every_cut_refused(sample_nack());
+    expect_every_cut_refused(TopicInfo{"orders", {}});
+    FetchRequest fetch;
+    fetch.topic = "t";
+    fetch.positions = {{0, 5}, {2, 7}};
+    expect_every_cut_refused(fetch);
+}
+
+TEST(Protocol, FalseCountsDoNotAllocateGigabytes) {
+    ByteWriter w;
+    w.str("orders");
+    w.num<uint32_t>(0);
+    w.num<uint32_t>(0xFFFFFFFF);  // "four billion records follow"
+    ByteReader r(w.view());
+    EXPECT_EQ(error_of([&] { ProduceRequest::decode(r); }), ErrorCode::kMalformedRequest);
+}
+
+TEST(Protocol, Frames) {
+    const std::string frame = request_frame(7, sample_nack());
+    ByteReader r(frame);
+    EXPECT_EQ(r.num<uint32_t>(), frame.size() - 4);
+    const RequestHeader header = RequestHeader::decode(r);
+    EXPECT_EQ(header.version, kVersion);
+    EXPECT_EQ(header.api, Api::kNack);
+    EXPECT_EQ(header.correlation_id, 7u);
+    EXPECT_EQ(NackRequest::decode(r).offset, 99u);
+
+    const std::string failure = error_frame(8, ErrorCode::kUnknownTopic, std::string(5000, 'x'));
+    ByteReader f(failure);
+    EXPECT_EQ(f.num<uint32_t>(), failure.size() - 4);
+    const ResponseHeader response = ResponseHeader::decode(f);
+    EXPECT_EQ(response.correlation_id, 8u);
+    EXPECT_EQ(response.error, ErrorCode::kUnknownTopic);
+    EXPECT_EQ(f.str().size(), 1000u);
+}
+
+// Whatever arrives, a decoder either succeeds or throws our own error.
+TEST(Protocol, RandomBytesNeverCrashAnyDecoder) {
+    std::mt19937 random(5);
+    const auto attempt = [](std::string_view bytes, auto decode) {
+        ByteReader r(bytes);
+        try {
+            decode(r);
+        } catch (const Error& e) {
+            EXPECT_EQ(e.code(), ErrorCode::kMalformedRequest);
+        }
+    };
+    for (int round = 0; round < 20'000; ++round) {
+        std::string bytes = round % 2 ? encoded(sample_produce()) : std::string(random() % 80, '\0');
+        for (int change = 0; change < (round % 2 ? 3 : 80) && !bytes.empty(); ++change) {
+            bytes[random() % bytes.size()] = static_cast<char>(random());
+        }
+        attempt(bytes, [](ByteReader& r) { ProduceRequest::decode(r); });
+        attempt(bytes, [](ByteReader& r) { FetchRequest::decode(r); });
+        attempt(bytes, [](ByteReader& r) { FetchResponse::decode(r); });
+        attempt(bytes, [](ByteReader& r) { TopicList::decode(r); });
+        attempt(bytes, [](ByteReader& r) { JoinGroupResponse::decode(r); });
+        attempt(bytes, [](ByteReader& r) { NackRequest::decode(r); });
+        attempt(bytes, [](ByteReader& r) { DescribeGroupResponse::decode(r); });
+    }
+}
