@@ -20,3 +20,4 @@ endfunction()
 
 mk_test(common_test mk_storage)
 mk_test(record_test mk_storage)
+mk_test(log_test mk_storage)

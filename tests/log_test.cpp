@@ -1,0 +1,160 @@
+#include "storage/log.h"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <random>
+#include <thread>
+
+#include "test_util.h"
+
+using namespace mk;
+using namespace mk::test;
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr uint64_t kPlenty = 1 << 20;
+
+LogOptions small_segments(uint64_t segment_bytes = 400) {
+    LogOptions options;
+    options.segment_bytes = segment_bytes;
+    options.index_interval_bytes = 100;
+    options.fsync = FsyncMode::kNever;  // speed; durability has its own tests
+    return options;
+}
+
+void append_values(Log& log, int from, int to) {
+    for (int i = from; i < to; ++i) {
+        std::vector<Record> one{make_record("value-" + std::to_string(i), "key-" + std::to_string(i % 3))};
+        log.append(one);
+    }
+}
+
+// Reads the whole log the way a consumer does: fetch, decode, move on.
+std::vector<Record> read_all(const Log& log, uint64_t from, uint64_t max_bytes = kPlenty) {
+    std::vector<Record> all;
+    for (uint64_t offset = from; offset < log.end_offset();) {
+        const std::vector<Record> part = decode_records(read_slice(log.read(offset, max_bytes).data));
+        if (part.empty()) throw std::runtime_error("read made no progress");
+        for (const Record& record : part) {
+            if (record.offset != offset) throw std::runtime_error("offsets are not in sequence");
+            all.push_back(record);
+            ++offset;
+        }
+    }
+    return all;
+}
+
+void expect_values(const Log& log, uint64_t from, int count) {
+    const std::vector<Record> all = read_all(log, from);
+    ASSERT_EQ(all.size(), static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        EXPECT_EQ(all[static_cast<size_t>(i)].value, "value-" + std::to_string(static_cast<int>(from) + i));
+    }
+}
+
+std::vector<fs::path> files_with(const fs::path& dir, const std::string& extension) {
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().extension() == extension) files.push_back(entry.path());
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+void make_older(const fs::path& path, int seconds) {
+    struct stat info{};
+    ASSERT_EQ(::stat(path.c_str(), &info), 0);
+    const struct timespec times[2] = {{info.st_atim.tv_sec, 0}, {info.st_mtim.tv_sec - seconds, 0}};
+    ASSERT_EQ(::utimensat(AT_FDCWD, path.c_str(), times, 0), 0);
+}
+
+}  // namespace
+
+TEST(Log, StartsEmpty) {
+    const TempDir dir;
+    const Log log(dir.path(), {});
+    EXPECT_EQ(log.start_offset(), 0u);
+    EXPECT_EQ(log.end_offset(), 0u);
+    EXPECT_EQ(log.read(0, kPlenty).data.length, 0u);
+    EXPECT_EQ(error_of([&] { log.read(1, kPlenty); }), ErrorCode::kOffsetOutOfRange);
+}
+
+TEST(Log, SavesCloseReopenReadsBack) {
+    const TempDir dir;
+    {
+        Log log(dir.path(), {});
+        std::vector<Record> batch{make_record("hello", "k"), make_record(""), make_record("my second message")};
+        batch[0].headers = {{"h", "1"}};
+        EXPECT_EQ(log.append(batch), 0u);
+        EXPECT_EQ(batch[2].offset, 2u);
+        EXPECT_GT(batch[2].timestamp_ms, 0);
+    }
+    Log log(dir.path(), {});
+    EXPECT_EQ(log.truncated_bytes(), 0u);
+    const std::vector<Record> all = read_all(log, 0);
+    ASSERT_EQ(all.size(), 3u);
+    EXPECT_EQ(all[0].value, "hello");
+    EXPECT_EQ(all[0].headers, (std::vector<Header>{{"h", "1"}}));
+    EXPECT_EQ(all[2].value, "my second message");
+
+    std::vector<Record> more{make_record("after restart")};
+    EXPECT_EQ(log.append(more), 3u);
+    EXPECT_EQ(log.read_one(3).value, "after restart");
+}
+
+TEST(Log, EmptyBatchChangesNothing) {
+    const TempDir dir;
+    Log log(dir.path(), {});
+    append_values(log, 0, 2);
+    std::vector<Record> none;
+    EXPECT_EQ(log.append(none), 2u);
+    EXPECT_EQ(log.end_offset(), 2u);
+}
+
+TEST(Log, SplitsIntoSegmentsAndFindsEveryOffset) {
+    const TempDir dir;
+    Log log(dir.path(), small_segments());
+    append_values(log, 0, 200);
+    EXPECT_GT(log.segment_count(), 10u);
+    for (uint64_t offset = 0; offset < 200; ++offset) {
+        EXPECT_EQ(log.read_one(offset).value, "value-" + std::to_string(offset));
+    }
+    expect_values(log, 0, 200);
+    expect_values(log, 137, 63);
+
+    const Log reopened(dir.path(), small_segments());
+    EXPECT_EQ(reopened.segment_count(), log.segment_count());
+    expect_values(reopened, 0, 200);
+}
+
+TEST(Log, ReadHonoursTheSizeLimitButAlwaysMakesProgress) {
+    const TempDir dir;
+    Log log(dir.path(), {});
+    std::vector<Record> batch{make_record(std::string(5000, 'a')), make_record("b"), make_record("c")};
+    log.append(batch);
+
+    const auto tiny = log.read(0, 1);
+    EXPECT_EQ(decode_records(read_slice(tiny.data)).size(), 1u);
+    EXPECT_EQ(log.read(1, 60).data.length, 60u);  // may end in the middle of a record
+    EXPECT_EQ(read_all(log, 0, 1).size(), 3u);
+}
+
+TEST(Log, BatchLargerThanASegmentGetsItsOwn) {
+    const TempDir dir;
+    Log log(dir.path(), small_segments());
+    append_values(log, 0, 1);
+    std::vector<Record> big{make_record(std::string(3000, 'x')), make_record(std::string(3000, 'y'))};
+    log.append(big);
+    append_values(log, 3, 4);
+    EXPECT_EQ(log.segment_count(), 3u);
+    EXPECT_EQ(log.read_one(2).value, std::string(3000, 'y'));
+    EXPECT_EQ(log.read_one(3).value, "value-3");
+}
