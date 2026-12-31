@@ -243,3 +243,55 @@ TEST_F(ServerTest, AnswersAClientThatHasFinishedSending) {
     EXPECT_EQ(peer.receive(), "echo:two");
     EXPECT_EQ(peer.receive(), "<closed>");
 }
+
+TEST_F(ServerTest, WaitingRequestIsAnsweredWhenDataArrives) {
+    Server& server = start();
+    Peer peer(server.port());
+    peer.send(frame_of("wait"));
+    ASSERT_TRUE(eventually([&] { return handler_->handled == 1; }));
+    std::this_thread::sleep_for(30ms);
+    EXPECT_EQ(handler_->handled, 1);
+    const auto start_time = std::chrono::steady_clock::now();
+    handler_->data_ready = true;
+    server.wake();
+    EXPECT_EQ(peer.receive(), "echo:wait");
+    EXPECT_LT(std::chrono::steady_clock::now() - start_time, 2s);
+}
+
+TEST_F(ServerTest, WaitingRequestIsAnsweredWhenTimeIsUp) {
+    Peer peer(start().port());
+    const auto start_time = std::chrono::steady_clock::now();
+    EXPECT_EQ(peer.ask("wait briefly"), "echo:wait briefly");
+    EXPECT_GE(std::chrono::steady_clock::now() - start_time, 80ms);
+}
+
+TEST_F(ServerTest, DataArrivingJustBeforeTheWaitStartsIsNotMissed) {
+    Server& server = start();
+    for (int i = 0; i < 200; ++i) {
+        handler_->data_ready = false;
+        Peer peer(server.port());
+        std::thread producer([&] {
+            handler_->data_ready = true;
+            server.wake();
+        });
+        const auto start_time = std::chrono::steady_clock::now();
+        EXPECT_EQ(peer.ask("wait"), "echo:wait");
+        EXPECT_LT(std::chrono::steady_clock::now() - start_time, 3s) << "round " << i;
+        producer.join();
+    }
+}
+
+TEST_F(ServerTest, ClientLeavingWhileWaitingDoesNotLeaveTheServerSpinning) {
+    Server& server = start();
+    {
+        Peer peer(server.port());
+        peer.send(frame_of("wait briefly"));
+        ASSERT_TRUE(eventually([&] { return handler_->handled == 1; }));
+    }
+    ASSERT_TRUE(eventually([&] { return handler_->gone == 1; }));
+    std::this_thread::sleep_for(100ms);  // past the deadline of the request that left
+    const double before = cpu_seconds();
+    std::this_thread::sleep_for(400ms);
+    EXPECT_LT(cpu_seconds() - before, 0.2);
+    EXPECT_EQ(handler_->handled, 1);
+}
