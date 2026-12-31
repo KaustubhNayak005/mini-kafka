@@ -179,3 +179,35 @@ TEST_F(GroupTest, CommitsOutsideTheLogAreRefused) {
     EXPECT_NO_THROW(commit(1, 0));                                           // replay
     EXPECT_EQ(describe().committed, 0u);
 }
+
+TEST_F(GroupTest, FailuresAreCountedAndThePauseGrows) {
+    topics_->create("orders", {1, 0, 1000});
+    fill("orders", 0, 2);
+    join(1);
+    const std::vector<uint32_t> expected{1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000};
+    for (uint32_t i = 0; i < expected.size(); ++i) {
+        const NackResponse r = nack(1, 0);
+        EXPECT_EQ(r.attempts, i + 1);
+        EXPECT_EQ(r.retry_after_ms, expected[i]);
+        EXPECT_FALSE(r.dead_lettered);
+    }
+    for (int i = 0; i < 100; ++i) nack(1, 0);  // far enough to overflow a careless shift
+    EXPECT_EQ(nack(1, 0).retry_after_ms, 60000u);
+    EXPECT_EQ(describe().attempts, 109u);
+    EXPECT_EQ(describe().committed, 0u);
+    EXPECT_EQ(topics_->find("orders.dlq"), nullptr);  // 0 attempts means never give up
+}
+
+TEST_F(GroupTest, CountingStartsAgainForTheNextMessage) {
+    topics_->create("orders", {1, 5, 10});
+    fill("orders", 0, 5);
+    join(1);
+    nack(1, 0);
+    nack(1, 0);
+    commit(1, 0);  // "everything before 0 is done" says nothing about message 0
+    EXPECT_EQ(describe().attempts, 2u);
+    commit(1, 1);
+    EXPECT_EQ(describe().attempts, 0u);
+    EXPECT_EQ(nack(1, 3).attempts, 1u);  // and 1 and 2 are done
+    EXPECT_EQ(describe().committed, 3u);
+}
