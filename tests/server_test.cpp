@@ -1,0 +1,202 @@
+#include "network/server.h"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <future>
+#include <map>
+
+#include "common/bytes.h"
+#include "test_util.h"
+
+using namespace mk;
+using namespace mk::net;
+using namespace mk::test;
+using namespace std::chrono_literals;
+
+namespace {
+
+std::string frame_of(std::string_view body) {
+    ByteWriter w;
+    w.bytes(body);
+    return w.take();
+}
+
+// Understands a few words, enough to exercise everything the server can do.
+class ToyHandler : public Handler {
+public:
+    explicit ToyHandler(const std::filesystem::path& file)
+        : file_(std::make_shared<UniqueFd>(open_file(file, O_RDONLY))) {}
+
+    Reply handle(uint64_t connection, std::string_view frame, bool may_wait) override {
+        ++handled;
+        {
+            std::lock_guard lock(mutex_);
+            EXPECT_FALSE(active_[connection]) << "two requests of one connection at the same time";
+            active_[connection] = true;
+        }
+        Reply reply = answer(frame, may_wait);
+        std::lock_guard lock(mutex_);
+        active_[connection] = false;
+        return reply;
+    }
+
+    void disconnected(uint64_t connection) override {
+        std::lock_guard lock(mutex_);
+        EXPECT_FALSE(active_[connection]) << "disconnected while a request was running";
+        active_.erase(connection);
+        ++gone;
+    }
+
+    std::atomic<int> handled{0};
+    std::atomic<int> gone{0};
+    std::atomic<bool> data_ready{false};
+
+private:
+    Reply answer(std::string_view frame, bool may_wait) {
+        Reply reply;
+        if (frame == "slow") std::this_thread::sleep_for(100ms);
+        if (frame == "bye") reply.close = true;
+        if (frame.starts_with("wait") && !data_ready && may_wait) {
+            reply.wait = Reply::Wait{[this] { return data_ready.load(); }, frame == "wait" ? 5000ms : 80ms};
+            return reply;
+        }
+        if (frame == "file") {
+            // "[" + part of the file + "|" + another part + "]", as one frame
+            const uint64_t size = file_size(file_->get());
+            ByteWriter w;
+            w.num(static_cast<uint32_t>(size + 3 + 4));
+            w.raw("[");
+            reply.chunks.push_back({w.take(), {file_, file_->get(), 0, size}});
+            reply.chunks.push_back({"|", {file_, file_->get(), 10, 4}});
+            reply.chunks.push_back({"]", {}});
+            return reply;
+        }
+        reply.chunks.push_back({frame_of("echo:" + std::string(frame)), {}});
+        return reply;
+    }
+
+    std::shared_ptr<UniqueFd> file_;
+    std::mutex mutex_;
+    std::map<uint64_t, bool> active_;
+};
+
+class Peer {
+public:
+    explicit Peer(uint16_t port) : fd_(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::connect(fd_.get(), reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) throw_errno("connect");
+        const timeval limit{10, 0};
+        ::setsockopt(fd_.get(), SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    }
+
+    void send(std::string_view data) {
+        while (!data.empty()) {
+            const ssize_t sent = ::send(fd_.get(), data.data(), data.size(), MSG_NOSIGNAL);
+            if (sent <= 0) return;  // the server hung up; receive() will show it
+            data.remove_prefix(static_cast<size_t>(sent));
+        }
+    }
+
+    // The body of the next frame, or "<closed>".
+    std::string receive() {
+        std::string size = exactly(4);
+        return size.size() < 4 ? "<closed>" : exactly(load_le<uint32_t>(size.data()));
+    }
+
+    std::string ask(std::string_view body) {
+        send(frame_of(body));
+        return receive();
+    }
+
+    void finish_sending() { ::shutdown(fd_.get(), SHUT_WR); }
+    void hang_up() { fd_.reset(); }
+
+private:
+    std::string exactly(size_t size) {
+        std::string out(size, '\0');
+        size_t have = 0;
+        while (have < size) {
+            const ssize_t got = ::recv(fd_.get(), out.data() + have, size - have, 0);
+            if (got <= 0) break;
+            have += static_cast<size_t>(got);
+        }
+        out.resize(have);
+        return out;
+    }
+
+    UniqueFd fd_;
+};
+
+class ServerTest : public testing::Test {
+protected:
+    ServerTest() {
+        for (int i = 0; i < 300'000; ++i) contents_ += static_cast<char>('a' + i % 26);
+        write_file(dir_.path() / "data", contents_);
+        handler_ = std::make_unique<ToyHandler>(dir_.path() / "data");
+    }
+    ~ServerTest() override { stop(); }
+
+    Server& start(ServerOptions options = {}) {
+        options.port = 0;
+        server_ = std::make_unique<Server>(options, *handler_);
+        thread_ = std::thread([this] { server_->run(); });
+        return *server_;
+    }
+
+    void stop() {
+        if (!thread_.joinable()) return;
+        server_->stop();
+        thread_.join();
+    }
+
+    TempDir dir_;
+    std::string contents_;
+    std::unique_ptr<ToyHandler> handler_;
+    std::unique_ptr<Server> server_;
+    std::thread thread_;
+};
+
+double cpu_seconds() {
+    timespec t{};
+    ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) / 1e9;
+}
+
+}  // namespace
+
+TEST_F(ServerTest, AnswersInOrder) {
+    Peer peer(start().port());
+    EXPECT_EQ(peer.ask("one"), "echo:one");
+    EXPECT_EQ(peer.ask(""), "echo:");
+    EXPECT_EQ(peer.ask("three"), "echo:three");
+}
+
+TEST_F(ServerTest, RequestArrivingOneByteAtATime) {
+    Peer peer(start().port());
+    for (const char c : frame_of("slowly does it")) peer.send({&c, 1});
+    EXPECT_EQ(peer.receive(), "echo:slowly does it");
+}
+
+TEST_F(ServerTest, ManyRequestsInOnePacketKeepTheirOrder) {
+    Peer peer(start().port());
+    std::string all;
+    for (int i = 0; i < 500; ++i) all += frame_of(std::to_string(i));
+    peer.send(all);
+    for (int i = 0; i < 500; ++i) EXPECT_EQ(peer.receive(), "echo:" + std::to_string(i));
+}
+
+TEST_F(ServerTest, LargeFramesBothWays) {
+    Peer peer(start().port());
+    const std::string big(5'000'000, 'x');
+    EXPECT_EQ(peer.ask(big), "echo:" + big);
+    EXPECT_EQ(peer.ask("small"), "echo:small");
+}
