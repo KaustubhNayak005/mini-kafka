@@ -129,7 +129,10 @@ void Segment::append(std::string_view records, uint64_t record_count) {
     try {
         pwrite_all(log_fd_.get(), records, size_);
     } catch (const Error&) {
-        if (::ftruncate(log_fd_.get(), static_cast<off_t>(size_)) != 0) throw_errno("undo a failed write");
+        if (::ftruncate(log_fd_.get(), static_cast<off_t>(size_)) != 0) {
+            broken_ = true;
+            throw_errno("undo a failed write");
+        }
         throw;
     }
 

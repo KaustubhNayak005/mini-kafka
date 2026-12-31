@@ -66,8 +66,10 @@ public:
                                             uint32_t index_interval);
 
     // Adds encoded records. If writing fails part way, the file is put back
-    // the way it was before the error is passed on.
+    // the way it was before the error is passed on. If even that fails, the
+    // segment is broken() and must not be written to again.
     void append(std::string_view records, uint64_t record_count);
+    bool broken() const { return broken_; }
 
     void sync();
 
@@ -122,6 +124,7 @@ private:
     UniqueFd index_fd_;
     std::vector<IndexEntry> index_;
     size_t index_entries_written_ = 0;
+    bool broken_ = false;
 };
 
 }  // namespace mk

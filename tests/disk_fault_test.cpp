@@ -177,3 +177,29 @@ TEST_F(DiskFault, AConfirmedMessageCanBeReadAtOnce) {
     for (std::thread& thread : threads) thread.join();
     EXPECT_EQ(too_early, 0);
 }
+
+// Half of a batch is in the file and cannot be removed again. Anything written
+// after it would be mixed up with it, so the partition has to stop.
+TEST_F(DiskFault, AWriteThatCannotBeUndoneStopsThePartition) {
+    {
+        Log log(dir_.path(), options(FsyncMode::kNever));
+        append(log, 10);
+        bool half_written = false;
+        on_pwrite = [&](int fd, const void* data, size_t size, off_t position) -> std::optional<ssize_t> {
+            if (half_written) return fail(EIO);
+            half_written = true;
+            static const auto next = real<ssize_t (*)(int, const void*, size_t, off_t)>("pwrite");
+            return next(fd, data, size / 2, position);
+        };
+        on_ftruncate = [](int) { return fail(EIO); };
+        std::vector<Record> batch{make_record("a"), make_record("b"), make_record("c")};
+        EXPECT_EQ(error_of([&] { log.append(batch); }), ErrorCode::kStorage);
+        work_again();
+        EXPECT_EQ(error_of([&] { append(log, 10); }), ErrorCode::kStorage);
+        EXPECT_EQ(count(log), 1u);
+    }
+    Log log(dir_.path(), options(FsyncMode::kNever));
+    const uint64_t next = log.end_offset();
+    EXPECT_EQ(append(log, 10), next);
+    EXPECT_EQ(count(log), next + 1);
+}

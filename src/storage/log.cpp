@@ -94,7 +94,12 @@ uint64_t Log::append(std::vector<Record>& records) {
         if (segments_.back()->size() > 0 && segments_.back()->size() + encoded.size() > options_.segment_bytes) {
             roll_locked();
         }
-        segments_.back()->append(encoded, records.size());
+        try {
+            segments_.back()->append(encoded, records.size());
+        } catch (const Error&) {
+            failed_ = segments_.back()->broken();
+            throw;
+        }
         end = offset;
         if (options_.fsync != FsyncMode::kAlways) set_readable_locked(end_mark_locked());
     }
