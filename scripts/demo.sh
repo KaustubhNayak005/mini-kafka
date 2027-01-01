@@ -17,13 +17,14 @@ done
 
 work="$(mktemp -d)"
 server_pid=""
+follower_pid=""
 failures=0
 
 cleanup() {
-  if [ -n "$server_pid" ]; then
-    kill "$server_pid" 2> /dev/null || true
-    wait "$server_pid" 2> /dev/null || true
-  fi
+  for pid in $server_pid $follower_pid; do
+    kill "$pid" 2> /dev/null || true
+    wait "$pid" 2> /dev/null || true
+  done
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -41,9 +42,10 @@ check() { # check "what should be true" "expected" "actual"
   fi
 }
 
-start_server() { # start_server PORT, where 0 picks a free one
+start_server() { # start_server PORT [FOLDER [OPTION...]], where port 0 picks a free one
   : > "$work/server.out"
-  "$build/minikafka-server" --data-dir "$work/data" --port "$1" > "$work/server.out" 2> "$work/server.err" &
+  "$build/minikafka-server" --data-dir "$work/${2:-data}" --port "$1" "${@:3}" \
+    > "$work/server.out" 2> "$work/server.err" &
   server_pid=$!
   for _ in $(seq 100); do
     port="$(sed -n 's/^listening on .*:\([0-9]*\)$/\1/p' "$work/server.out")"
@@ -118,6 +120,29 @@ kill "$server_pid"
 wait "$server_pid" && code=0 || code=$?
 server_pid=""
 check "it ended cleanly" 0 "$code"
+
+step "Two brokers: the leader waits until its follower has each message"
+start_server 0 leader --wait-for-followers 1
+mk topic create safe --partitions 2
+mk produce safe < "$work/sent" > /dev/null 2> "$work/refused" && refused=no || refused=yes
+check "without a follower, nothing is accepted" yes "$refused"
+sed 's/^/      /' "$work/refused"
+"$build/minikafka-server" --data-dir "$work/copy" --port 0 --follow "127.0.0.1:$port" > /dev/null 2> "$work/copy.err" &
+follower_pid=$!
+# It takes a moment until the leader knows its follower.
+for _ in $(seq 100); do
+  mk produce safe < "$work/sent" > /dev/null 2>&1 && break
+  sleep 0.1
+done
+
+step "The leader's disk is lost, and the follower takes over"
+kill -9 "$server_pid" "$follower_pid"
+wait "$server_pid" "$follower_pid" 2> /dev/null || true
+server_pid="" follower_pid=""
+rm -r "$work/leader"
+start_server 0 copy
+mk consume safe --from-beginning --exit-when-idle 500 > "$work/rescued" 2> /dev/null
+check "all 1,000 confirmed messages are there" "$(md5sum < "$work/sent")" "$(sort "$work/rescued" | md5sum)"
 
 echo
 if [ "$failures" -gt 0 ]; then
