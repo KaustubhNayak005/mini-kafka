@@ -57,6 +57,7 @@ public:
 
     std::atomic<int> handled{0};
     std::atomic<int> gone{0};
+    std::atomic<int> saved{0};
     std::atomic<bool> data_ready{false};
     std::function<void()> before_waiting;  // runs after the handler has found nothing
 
@@ -68,6 +69,17 @@ private:
         if (frame.starts_with("wait") && !data_ready && may_wait) {
             if (before_waiting) before_waiting();
             reply.wait = Reply::Wait{[this] { return data_ready.load(); }, frame == "wait" ? 5000ms : 80ms};
+            return reply;
+        }
+        if (frame.starts_with("save")) {
+            // Like a produce request: must not be handled a second time.
+            ++saved;
+            reply.wait = Reply::Wait{[this] { return data_ready.load(); }, frame == "save" ? 5000ms : 80ms,
+                                     [this] {
+                                         Reply late;
+                                         late.chunks.push_back({frame_of(data_ready ? "confirmed" : "too late"), {}});
+                                         return late;
+                                     }};
             return reply;
         }
         if (frame == "file") {
@@ -397,6 +409,48 @@ TEST_F(ServerTest, DataArrivingJustBeforeTheWaitStartsIsNotMissed) {
     const auto start_time = std::chrono::steady_clock::now();
     EXPECT_EQ(peer.ask("wait"), "echo:wait");
     EXPECT_LT(std::chrono::steady_clock::now() - start_time, 3s);
+}
+
+// A request that has changed something must not be handled again after waiting.
+TEST_F(ServerTest, WaitingRequestCanBeFinishedInsteadOfHandledAgain) {
+    Server& server = start();
+    Peer peer(server.port());
+    EXPECT_EQ(peer.ask("save briefly"), "too late");
+    peer.send(frame_of("save") + frame_of("next"));
+    ASSERT_TRUE(eventually([&] { return handler_->saved == 2; }));
+    std::this_thread::sleep_for(30ms);
+    EXPECT_EQ(handler_->handled, 2) << "the next request has to wait its turn";
+    handler_->data_ready = true;
+    server.wake();
+    EXPECT_EQ(peer.receive(), "confirmed");
+    EXPECT_EQ(peer.receive(), "echo:next");
+    EXPECT_EQ(handler_->saved, 2);
+    EXPECT_EQ(handler_->handled, 3);
+
+    // The request itself is no longer needed while it waits.
+    handler_->data_ready = false;
+    Peer large(server.port());
+    large.send(frame_of("save" + std::string(5'000'000, 'x')));
+    ASSERT_TRUE(eventually([&] { return handler_->saved == 3; }));
+    EXPECT_TRUE(eventually([&] { return server.large_buffer_bytes() == 0; }, 60ms));
+    EXPECT_EQ(large.receive(), "too late");
+}
+
+TEST_F(ServerTest, WorkersAreFreeWhileRequestsWait) {
+    ServerOptions options;
+    options.workers = 2;
+    Server& server = start(options);
+    std::vector<std::unique_ptr<Peer>> waiting;
+    for (int i = 0; i < 20; ++i) {
+        waiting.push_back(std::make_unique<Peer>(server.port()));
+        waiting.back()->send(frame_of("save"));
+    }
+    ASSERT_TRUE(eventually([&] { return handler_->saved == 20; }));
+    Peer other(server.port());
+    EXPECT_EQ(other.ask("hello"), "echo:hello");
+    handler_->data_ready = true;
+    server.wake();
+    for (const auto& peer : waiting) EXPECT_EQ(peer->receive(), "confirmed");
 }
 
 TEST_F(ServerTest, ClientLeavingWhileWaitingDoesNotLeaveTheServerSpinning) {

@@ -26,11 +26,14 @@ struct Reply {
     };
     std::vector<Chunk> chunks;
 
-    // Set instead of `chunks` when there is nothing to say yet. The request is
-    // handled again once ready() is true or the time is up.
+    // Set instead of `chunks` when there is nothing to say yet. Once ready() is
+    // true or the time is up, the request is handled again. If that would do
+    // something twice, set finish(): it then gives the answer instead. Both are
+    // called from the network thread, so they must be quick and must not throw.
     struct Wait {
         std::function<bool()> ready;
         std::chrono::milliseconds limit{0};
+        std::function<Reply()> finish{};
     };
     std::optional<Wait> wait;
 
@@ -101,6 +104,7 @@ private:
         size_t output_index = 0;      // chunk being sent
         uint64_t output_sent = 0;     // bytes of it already gone
         std::function<bool()> ready;  // set while waiting
+        std::function<Reply()> finish;
         Clock::time_point deadline;
         Clock::time_point last_progress;
         uint32_t armed = 0;  // what epoll is watching for
@@ -127,6 +131,7 @@ private:
     void start_next(Connection& c);
     void dispatch(Connection& c, bool may_wait);
     void collect_finished();
+    void take_reply(Connection& c, Reply reply);
     void send_output(Connection& c);
     void check_waiting();
     void check_stalled();
