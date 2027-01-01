@@ -56,13 +56,21 @@ public:
         uint64_t end_offset = 0;
     };
 
+    static constexpr uint64_t kNoLimit = UINT64_MAX;
+
     // Finds the bytes starting at `offset`. Always includes one whole record,
     // even if it is larger than max_bytes. Empty when offset == end_offset().
+    // Nothing from offset `before` on is included, as if the log ended there.
     // Throws kOffsetOutOfRange for anything outside the log.
-    ReadResult read(uint64_t offset, uint64_t max_bytes) const;
+    ReadResult read(uint64_t offset, uint64_t max_bytes, uint64_t before = kNoLimit) const;
 
     // Convenience for the broker itself: one record, checksum verified.
     Record read_one(uint64_t offset) const;
+
+    // The checksum of the record just before `offset`. Two logs that agree on
+    // it very probably hold the same record there. Empty if that record is
+    // gone or never existed, because the log starts at `offset`.
+    std::optional<uint32_t> checksum_before(uint64_t offset) const;
 
     uint64_t start_offset() const;
 
@@ -72,9 +80,16 @@ public:
 
     void flush();
 
-    // Deletes whole old segments according to the retention settings. The one
-    // being written is never deleted. Returns how many went.
-    size_t enforce_retention(int64_t now);
+    // Deletes whole old segments according to the retention settings, but only
+    // records before offset `before`. The segment being written is never
+    // deleted. Returns how many went.
+    size_t enforce_retention(int64_t now, uint64_t before = kNoLimit);
+
+    // For a follower that cannot continue, because the leader has deleted what
+    // comes next: deletes every record and goes on at `offset`, which must be
+    // after the end. If this is interrupted, a part of the old records is left,
+    // or an empty log that starts at 0, and it can be done again.
+    void restart_at(uint64_t offset);
 
     size_t segment_count() const;
     uint64_t truncated_bytes() const { return truncated_bytes_; }  // cut off at startup
@@ -89,7 +104,16 @@ private:
         uint64_t position = 0;
     };
 
+    // Where to look for a record: in this segment, from `hint` up to `limit`.
+    struct Place {
+        std::shared_ptr<Segment> segment;
+        uint64_t hint = 0;
+        uint64_t limit = 0;
+    };
+
     Mark end_mark_locked() const;
+    Place place_locked(uint64_t offset) const;
+    void throw_if_outside_locked(uint64_t offset) const;
     void set_readable_locked(const Mark& mark);
     uint64_t write_locked(std::string_view encoded, uint64_t record_count);
     void roll_locked();
@@ -99,6 +123,9 @@ private:
     const std::filesystem::path dir_;
     const LogOptions options_;
 
+    // One thread deletes files at a time, so that the oldest always go first.
+    // Taken before mutex_.
+    std::mutex delete_mutex_;
     mutable std::mutex mutex_;
     bool flushing_ = false;  // a thread is in sync_through(), waiting for the disk
     std::condition_variable flush_done_;

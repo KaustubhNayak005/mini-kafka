@@ -94,6 +94,7 @@ public:
     // The exact position of `offset`, searching from `hint` up to `end`.
     uint64_t find_position(uint64_t offset, uint64_t hint, uint64_t end) const;
     uint64_t record_size_at(uint64_t position) const;
+    uint32_t checksum_at(uint64_t position) const;
     FileSlice slice(uint64_t position, uint64_t length) const;
 
     static std::string file_stem(uint64_t base_offset);

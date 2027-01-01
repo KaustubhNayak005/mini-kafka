@@ -12,6 +12,7 @@
 #include <random>
 #include <thread>
 
+#include "common/crc32c.h"
 #include "test_util.h"
 
 using namespace mk;
@@ -161,6 +162,53 @@ TEST(Log, ReadHonoursTheSizeLimitButAlwaysMakesProgress) {
     EXPECT_EQ(decode_records(read_slice(tiny.data)).size(), 1u);
     EXPECT_EQ(log.read(1, 60).data.length, 60u);  // may end in the middle of a record
     EXPECT_EQ(read_all(log, 0, 1).size(), 3u);
+}
+
+// The leader asks for this when consumers must not see everything yet.
+TEST(LogRead, StopsBeforeAGivenOffset) {
+    const TempDir dir;
+    Log log(dir.path(), small_segments());
+    append_values(log, 0, 40);
+    ASSERT_GT(log.segment_count(), 3u);
+    for (uint64_t before = 0; before <= 41; ++before) {
+        SCOPED_TRACE("before " + std::to_string(before));
+        const uint64_t stop = std::min<uint64_t>(before, 40);
+        uint64_t next = 0;
+        while (next < stop) {
+            const Log::ReadResult part = log.read(next, kPlenty, before);
+            EXPECT_EQ(part.end_offset, 40u) << "the real end, in spite of the limit";
+            const std::vector<Record> records = decode_records(read_slice(part.data));
+            ASSERT_FALSE(records.empty());
+            for (const Record& record : records) ASSERT_EQ(record.offset, next++);
+        }
+        EXPECT_EQ(next, stop);
+        for (uint64_t offset = stop; offset <= 40; ++offset) EXPECT_EQ(log.read(offset, 1, before).data.length, 0u);
+    }
+    EXPECT_EQ(error_of([&] { log.read(41, 1, 5); }), ErrorCode::kOffsetOutOfRange);
+}
+
+TEST(LogRead, KnowsTheChecksumBeforeAnOffset) {
+    const TempDir dir;
+    LogOptions options = small_segments();
+    options.retention_bytes = 800;
+    uint64_t start = 0;
+    {
+        Log log(dir.path(), options);
+        EXPECT_EQ(log.checksum_before(0), std::nullopt);
+        append_values(log, 0, 40);
+        log.enforce_retention(now_ms());
+        start = log.start_offset();
+        ASSERT_GT(start, 0u);
+    }
+    const Log log(dir.path(), options);
+    EXPECT_EQ(log.checksum_before(start), std::nullopt) << "the record before it is gone";
+    for (uint64_t offset = start; offset < 40; ++offset) {
+        const std::string bytes = read_slice(log.read(offset, 1).data);
+        const uint32_t expected = crc32c(bytes.substr(kRecordPrefix), crc32c(bytes.substr(0, 4)));
+        EXPECT_EQ(log.checksum_before(offset + 1), expected) << offset;
+    }
+    EXPECT_EQ(error_of([&] { log.checksum_before(41); }), ErrorCode::kOffsetOutOfRange);
+    EXPECT_EQ(error_of([&] { log.checksum_before(start - 1); }), ErrorCode::kOffsetOutOfRange);
 }
 
 TEST(Log, BatchLargerThanASegmentGetsItsOwn) {
@@ -406,6 +454,22 @@ TEST(LogRetention, ReaderKeepsItsDataWhileTheFileIsDeleted) {
     EXPECT_EQ(decode_records(read_slice(held.data)).front().value, "value-0");
 }
 
+TEST(LogRetention, SparesWhatIsNotConfirmedYet) {
+    const TempDir dir;
+    LogOptions options = small_segments();
+    options.retention_bytes = 0;
+    Log log(dir.path(), options);
+    append_values(log, 0, 50);
+    EXPECT_EQ(log.enforce_retention(now_ms(), 0), 0u);
+    EXPECT_EQ(log.start_offset(), 0u);
+    for (const uint64_t before : {uint64_t{20}, uint64_t{33}}) {
+        EXPECT_GT(log.enforce_retention(now_ms(), before), 0u);
+        EXPECT_LE(log.start_offset(), before);
+        EXPECT_GT(log.start_offset(), before - 10) << "the rest may go";
+        expect_values(log, log.start_offset(), static_cast<int>(50 - log.start_offset()));
+    }
+}
+
 TEST(LogRetention, LeftoverIndexFromAnInterruptedDeleteIsCleanedUp) {
     const TempDir dir;
     { append_values(*std::make_unique<Log>(dir.path(), small_segments()), 0, 50); }
@@ -416,8 +480,6 @@ TEST(LogRetention, LeftoverIndexFromAnInterruptedDeleteIsCleanedUp) {
     expect_values(log, log.start_offset(), static_cast<int>(50 - log.start_offset()));
 }
 
-// A full disk must fail the append cleanly and leave the log usable. The limit
-// on file size stands in for the full disk; it needs its own process.
 // A follower's log holds the same bytes as the leader's. Only the files may
 // start at other offsets, because each server has its own segment size.
 TEST(LogCopy, IsTheSameByteForByte) {
@@ -494,6 +556,44 @@ TEST(LogCopy, SavesTheGoodRecordsInFrontOfDamage) {
     expect_values(follower, 0, 10);
 }
 
+TEST(LogCopy, StartsOverBehindAGap) {
+    for (const FsyncMode fsync : {FsyncMode::kAlways, FsyncMode::kNever}) {
+        SCOPED_TRACE(fsync_mode_name(fsync));
+        const TempDir leader_dir;
+        const TempDir dir;
+        Log leader(leader_dir.path(), small_segments());
+        append_values(leader, 0, 30);
+        LogOptions options = small_segments();
+        options.fsync = fsync;
+        {
+            Log follower(dir.path(), options);
+            copy_all(leader, follower);
+            const auto held = follower.read(0, kPlenty);
+            EXPECT_EQ(error_of([&] { follower.restart_at(30); }), ErrorCode::kInvalidArgument) << "there is no gap";
+            EXPECT_EQ(error_of([&] { follower.restart_at(7); }), ErrorCode::kInvalidArgument);
+            expect_values(follower, 0, 30);
+
+            follower.restart_at(40);
+            EXPECT_EQ(follower.start_offset(), 40u);
+            EXPECT_EQ(follower.end_offset(), 40u);
+            EXPECT_EQ(follower.segment_count(), 1u);
+            EXPECT_EQ(files_with(dir.path(), ".log").size(), 1u);
+            EXPECT_EQ(follower.checksum_before(40), std::nullopt);
+            EXPECT_EQ(decode_records(read_slice(held.data)).front().value, "value-0") << "a reader was still at it";
+
+            append_values(leader, 30, 60);
+            follower.append_copy(read_slice(leader.read(40, 1).data));
+            expect_values(follower, 40, 1);
+        }
+        Log follower(dir.path(), options);
+        EXPECT_EQ(follower.start_offset(), 40u);
+        copy_all(leader, follower);
+        expect_values(follower, 40, 20);
+    }
+}
+
+// A full disk must fail the append cleanly and leave the log usable. The limit
+// on file size stands in for the full disk; it needs its own process.
 TEST(LogErrors, FailedWriteIsUndone) {
     const TempDir dir;
     const pid_t child = ::fork();
