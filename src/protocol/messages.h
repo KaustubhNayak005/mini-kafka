@@ -84,10 +84,12 @@ struct TopicList {
     static TopicList decode(ByteReader& r);
 };
 
-struct ListTopicsRequest : Empty {
+struct ListTopicsRequest {
     static constexpr Api kApi = Api::kListTopics;
     using Response = TopicList;
-    static ListTopicsRequest decode(ByteReader&) { return {}; }
+    uint64_t follower = 0;  // the follower that asks; 0 for everybody else, and then it is not sent
+    void encode(ByteWriter& w) const;
+    static ListTopicsRequest decode(ByteReader& r);
 };
 
 struct DescribeTopicRequest {
@@ -138,11 +140,15 @@ struct FetchRequest {
     struct Position {
         uint32_t partition = 0;
         uint64_t offset = 0;
+        uint32_t checksum = 0;  // followers only: of their record before `offset`, 0 if there is none
     };
     std::string topic;
     uint32_t max_wait_ms = 0;  // if there is nothing yet, wait this long for a message
     uint32_t max_bytes = 0;    // per partition; at least one record is always sent
     std::vector<Position> positions;
+    // The follower that asks, which means "I have saved everything before these
+    // offsets". 0 for consumers; then neither this nor the checksums are sent.
+    uint64_t follower = 0;
     void encode(ByteWriter& w) const;
     static FetchRequest decode(ByteReader& r);
 };

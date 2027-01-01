@@ -24,6 +24,10 @@ enum class ErrorCode : uint16_t {
     kCorruptData = 11,
     kInternal = 12,
     kNotOwner = 13,
+    kNotLeader = 14,
+    kTooFewFollowers = 15,
+    kNotConfirmed = 16,
+    kLogsDiffer = 17,
 };
 
 std::string_view error_name(ErrorCode code);

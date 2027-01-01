@@ -18,6 +18,10 @@ std::string_view error_name(ErrorCode code) {
         case ErrorCode::kCorruptData: return "corrupt data";
         case ErrorCode::kInternal: return "internal error";
         case ErrorCode::kNotOwner: return "partition not assigned to this consumer";
+        case ErrorCode::kNotLeader: return "not the leader";
+        case ErrorCode::kTooFewFollowers: return "too few followers";
+        case ErrorCode::kNotConfirmed: return "not confirmed in time";
+        case ErrorCode::kLogsDiffer: return "logs differ";
     }
     return "unrecognised error";
 }

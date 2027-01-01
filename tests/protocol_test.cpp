@@ -99,6 +99,56 @@ TEST(Protocol, FetchMessages) {
     EXPECT_EQ(p.partitions[0].records, "abc");
 }
 
+// A follower adds something to the end of two requests. Without it they are the
+// same bytes as before there were followers, so older clients still work.
+TEST(Protocol, FollowersIntroduceThemselves) {
+    FetchRequest consumer;
+    consumer.topic = "orders";
+    consumer.positions = {{0, 5}, {2, 7}};
+    FetchRequest follower = consumer;
+    follower.follower = 0x1122334455667788;
+    follower.positions[0].checksum = 11;
+    follower.positions[1].checksum = 22;
+
+    const FetchRequest copy = round_trip(follower);
+    EXPECT_EQ(copy.follower, follower.follower);
+    EXPECT_EQ(copy.positions.at(1).offset, 7u);
+    EXPECT_EQ(copy.positions.at(1).checksum, 22u);
+    EXPECT_EQ(round_trip(consumer).follower, 0u);
+    EXPECT_EQ(encoded(follower).substr(0, encoded(consumer).size()), encoded(consumer));
+    EXPECT_EQ(encoded(follower).size(), encoded(consumer).size() + 8 + 4 + 2 * 4);
+
+    EXPECT_EQ(round_trip(ListTopicsRequest{77}).follower, 77u);
+    EXPECT_EQ(encoded(ListTopicsRequest{}), "");
+
+    // Cut at any other place than between the two parts, it makes no sense.
+    const std::string bytes = encoded(follower);
+    for (size_t size = encoded(consumer).size() + 1; size < bytes.size(); ++size) {
+        ByteReader r(std::string_view(bytes).substr(0, size));
+        EXPECT_EQ(error_of([&] { FetchRequest::decode(r); }), ErrorCode::kMalformedRequest) << "cut to " << size;
+    }
+}
+
+TEST(Protocol, AFollowerMustSendOneChecksumPerPosition) {
+    FetchRequest q;
+    q.topic = "orders";
+    q.positions = {{0, 5}, {2, 7}};
+    for (const uint32_t count : {0u, 1u, 3u}) {
+        ByteWriter w(encoded(q));
+        w.num<uint64_t>(9);
+        w.num(count);
+        for (uint32_t i = 0; i < count; ++i) w.num<uint32_t>(0);
+        ByteReader r(w.view());
+        EXPECT_EQ(error_of([&] { FetchRequest::decode(r); }), ErrorCode::kMalformedRequest) << count;
+    }
+    ByteWriter zero(encoded(q));
+    zero.num<uint64_t>(0);
+    zero.num<uint32_t>(2);
+    zero.num<uint64_t>(0);
+    ByteReader r(zero.view());
+    EXPECT_EQ(error_of([&] { FetchRequest::decode(r); }), ErrorCode::kMalformedRequest);
+}
+
 TEST(Protocol, GroupMessages) {
     JoinGroupRequest join;
     join.group = "billing";
@@ -200,6 +250,7 @@ TEST(Protocol, RandomBytesNeverCrashAnyDecoder) {
         }
         attempt(bytes, [](ByteReader& r) { ProduceRequest::decode(r); });
         attempt(bytes, [](ByteReader& r) { FetchRequest::decode(r); });
+        attempt(bytes, [](ByteReader& r) { ListTopicsRequest::decode(r); });
         attempt(bytes, [](ByteReader& r) { FetchResponse::decode(r); });
         attempt(bytes, [](ByteReader& r) { TopicList::decode(r); });
         attempt(bytes, [](ByteReader& r) { JoinGroupResponse::decode(r); });

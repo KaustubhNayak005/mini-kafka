@@ -22,6 +22,15 @@ std::vector<Item> decode_list(ByteReader& r, DecodeItem&& decode_item) {
     return items;
 }
 
+// The optional end of some requests. Clients that know nothing of followers
+// stop before it.
+uint64_t decode_follower(ByteReader& r) {
+    if (r.remaining() == 0) return 0;
+    const auto follower = r.num<uint64_t>();
+    if (follower == 0) throw Error(ErrorCode::kMalformedRequest, "0 is not the number of a follower");
+    return follower;
+}
+
 }  // namespace
 
 RequestHeader RequestHeader::decode(ByteReader& r) {
@@ -66,6 +75,14 @@ void TopicList::encode(ByteWriter& w) const {
 
 TopicList TopicList::decode(ByteReader& r) {
     return {decode_list<TopicInfo>(r, [&] { return TopicInfo::decode(r); })};
+}
+
+void ListTopicsRequest::encode(ByteWriter& w) const {
+    if (follower != 0) w.num(follower);
+}
+
+ListTopicsRequest ListTopicsRequest::decode(ByteReader& r) {
+    return {decode_follower(r)};
 }
 
 void DescribeTopicRequest::encode(ByteWriter& w) const {
@@ -153,6 +170,9 @@ void FetchRequest::encode(ByteWriter& w) const {
         w.num(p.partition);
         w.num(p.offset);
     });
+    if (follower == 0) return;
+    w.num(follower);
+    encode_list(w, positions, [&](const Position& p) { w.num(p.checksum); });
 }
 
 FetchRequest FetchRequest::decode(ByteReader& r) {
@@ -166,6 +186,13 @@ FetchRequest FetchRequest::decode(ByteReader& r) {
         p.offset = r.num<uint64_t>();
         return p;
     });
+    q.follower = decode_follower(r);
+    if (q.follower == 0) return q;
+    const auto checksums = decode_list<uint32_t>(r, [&] { return r.num<uint32_t>(); });
+    if (checksums.size() != q.positions.size()) {
+        throw Error(ErrorCode::kMalformedRequest, "a follower must send one checksum for each position");
+    }
+    for (size_t i = 0; i < checksums.size(); ++i) q.positions[i].checksum = checksums[i];
     return q;
 }
 
