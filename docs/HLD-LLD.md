@@ -12,7 +12,7 @@ New words such as *offset*, *segment* or *fsync* are explained from zero in [LEA
 
 ## The project in one minute
 
-mini-kafka is a **message broker for a single Linux machine**, written in C++20 without libraries (only the tests use GoogleTest). Programs send it messages over TCP. It saves them in append-only files. Other programs read them later, at their own speed, and continue where they stopped.
+mini-kafka is a **small message broker for Linux**, written in C++20 without libraries (only the tests use GoogleTest). Programs send it messages over TCP. It saves them in append-only files. Other programs read them later, at their own speed, and continue where they stopped.
 
 Three problems make it interesting:
 
@@ -20,7 +20,7 @@ Three problems make it interesting:
 - **Being fast anyway.** Waiting for a disk takes milliseconds, so waiting has to be shared.
 - **Bad messages.** A message that nobody can handle must not block the others and must not vanish.
 
-It is **not** a distributed system: there is one broker, without replication. It is also not compatible with Kafka's own protocol. Section 1.9 has the full list.
+A second server can keep a copy of everything and take the first one's place, but only when a person tells it to. So it has **replication, but no automatic failover**. It is also not compatible with Kafka's own protocol. Section 1.9 has the full list.
 
 ---
 
@@ -30,11 +30,12 @@ It is **not** a distributed system: there is one broker, without replication. It
 
 | It must | It should | Left out on purpose |
 |---|---|---|
-| save messages in order, per partition | never lose a confirmed message when the broker is killed | several machines, replication |
+| save messages in order, per partition | never lose a confirmed message when the broker is killed | choosing a new leader automatically |
 | let any number of groups read the same messages | with `--fsync always`, also survive a power failure | automatic sharing when consumers come and go |
 | remember how far each group has read | serve many connections with few threads | exactly-once delivery |
 | retry failed messages, then set them aside | limit the memory that clients can use | passwords and encryption |
 | delete old messages by age or size | start quickly after a crash | Kafka's own protocol |
+| keep a copy on another server, if asked to | then also survive the loss of a whole disk | reading from copies |
 
 ## 1.2 The whole system
 
@@ -48,7 +49,7 @@ It is **not** a distributed system: there is one broker, without replication. It
 | **Consumer groups** | who owns which partition, how far the group has read, how often a message failed | Reading removes nothing. Progress is only a number per group and partition. |
 | **Background thread** | flushes group progress (and, with `--fsync interval`, the logs), deletes old segments | Nobody should wait for housekeeping. |
 
-On a machine with 16 logical CPUs, the broker runs 18 threads: 1 network, 16 workers, 1 background.
+On a machine with 16 logical CPUs, the broker runs 18 threads: 1 network, 16 workers, 1 background. A follower (1.10) has one more, and up to four for each topic.
 
 *Code:* `serve()` in [src/server/main.cpp](../src/server/main.cpp), `Broker::Impl` in [src/broker/broker.cpp](../src/broker/broker.cpp), `Server` in [src/network/server.h](../src/network/server.h)
 
@@ -134,8 +135,10 @@ If good records follow the bad one, it is not the usual unfinished end. Then the
 | Fixed shares in a group | automatic rebalancing | no heartbeats, no coordination protocol | if a consumer stays away, its partitions wait |
 | At-least-once | exactly-once | simple and safe | handlers must cope with repeats |
 | Group progress flushed in the background | flush every commit | consumers do not wait for the disk | a power failure can cause repeats |
+| Fixed roles for leader and follower | elect a leader automatically | no votes, no terms, no agreement between servers | a person has to react when the leader is lost |
+| Producers wait for exactly N followers | go on without slow ones, like Kafka | "confirmed" always means the same | they stop when a needed follower is away |
 
-Four of these are measured against the alternative or with different settings in [EVALUATION.md](EVALUATION.md): segments, the sparse index, group commit and `sendfile()`.
+Five of these are measured against the alternative or with different settings in [EVALUATION.md](EVALUATION.md): segments, the sparse index, group commit, `sendfile()` and waiting for followers.
 
 ## 1.9 What it promises, and what it does not
 
@@ -144,7 +147,32 @@ Four of these are measured against the alternative or with different settings in
 - The connection breaks before the producer hears the answer. The producer sends the batch again.
 - A consumer dies after handling a message and before committing it.
 
-**Not there:** replication, automatic rebalancing, exactly-once delivery, transactions, compression, log compaction by key, passwords, encryption, Kafka compatibility, and any system other than Linux.
+**Not there:** automatic failover, automatic rebalancing, exactly-once delivery, transactions, compression, log compaction by key, passwords, encryption, Kafka compatibility, and any system other than Linux.
+
+## 1.10 A copy on a second server
+
+```mermaid
+flowchart LR
+    P[Producers] -->|Produce| L
+    L[Leader] -->|confirmed messages only| C[Consumers]
+    F1[Follower 1] -->|Fetch from 118| L
+    F2[Follower 2] -->|Fetch from 110| L
+    L --> D0[(saved up to 120)]
+    F1 --> D1[(saved up to 118)]
+    F2 --> D2[(saved up to 110)]
+```
+
+(Here "up to 120" means: everything before 120.)
+
+- **The leader** is the broker that clients use. **A follower** is the same program, started with `--follow HOST:PORT`. It copies every topic, with the same offsets, and refuses clients.
+- **One rule keeps the copies equal:** the leader saves first, only then may a follower copy. So a follower can be behind, but never ahead.
+- **The question is the receipt.** "Give me 118" means "I have saved everything before 118".
+- **The confirmed end.** With `--wait-for-followers 1`, everything before 118 counts in this picture, with 2 everything before 110. Producers get their answer, and consumers their messages, only up to there. Otherwise a consumer could act on a message that is lost together with the leader.
+- **No automatic failover.** If the leader is lost, a person starts the follower without `--follow`.
+
+What happens when a follower restarts, is too far behind, or has something else than the leader is described in [REPLICATION.md](REPLICATION.md#when-something-goes-wrong).
+
+*Code:* `Follower` in [src/broker/follower.cpp](../src/broker/follower.cpp), `ConfirmedEnd` in [src/broker/follower_progress.cpp](../src/broker/follower_progress.cpp)
 
 ---
 
@@ -162,10 +190,13 @@ The network layer knows nothing about messages or topics. It only knows the inte
 | `net::WorkerPool` | `deque` of jobs, mutex, condition variable | `submit`, `stop` |
 | `Broker` | `TopicManager`, `OffsetStore`, `GroupCoordinator`, and the background thread | `handle`, `disconnected` |
 | `TopicManager` | `map<name, shared_ptr<const Topic>>` | `create`, `get`, `dead_letter_topic_for` |
-| `Log` | `vector<shared_ptr<Segment>>`, oldest first | `append`, `read`, `flush`, `enforce_retention` |
+| `Log` | `vector<shared_ptr<Segment>>`, oldest first | `append`, `read`, `flush`, `enforce_retention`; for followers `append_copy`, `restart_at` |
 | `Segment` | file descriptor, size, `vector<IndexEntry>` | `append`, `seal`, `recover`, `index_floor`, `find_position` |
 | `GroupCoordinator` | `map<(group, topic), map<partition, connection>>` | `join`, `commit`, `nack`, `release` |
 | `OffsetStore` | `map<(group, topic, partition), (offset, attempts)>` | `get`, `put`, `flush` |
+| `ConfirmedEnd`, one per partition of a leader that waits | `map<follower, offset>`, the confirmed end | `saved_by`, `end` |
+| `ConnectedFollowers` | which connection belongs to which follower | `seen`, `disconnected`, `count` |
+| `Follower`, only in a follower | one thread for the list of topics, up to four per topic | `find_topics`, `copy_topic`, `take` |
 
 **Who keeps what alive?** An answer that still has to be sent holds a `shared_ptr` to its segment (`FileSlice::owner`). If retention deletes the file meanwhile, the open file descriptor keeps the data readable until the answer is out.
 
@@ -239,7 +270,7 @@ Log::sync_through(offset):
 
 ![Four writers share two flushes](diagrams/lld-group-commit.svg)
 
-Whoever finds no flush running becomes the **leader** and flushes for everybody who has written so far. The others are **followers** and only wait.
+Whoever finds no flush running does it, for everybody who has written so far. The others only wait. (Elsewhere you may see these two called "leader" and "followers". That has nothing to do with the servers in 1.10.)
 
 **The limit:** in the running broker, every waiting request occupies a worker. So with 16 workers, at most 16 requests can share a flush. More clients do not help, more workers do (`--workers`).
 
@@ -281,7 +312,7 @@ One round of `Server::run`:
 epoll_wait                       sleep until a socket, the eventfd or a deadline needs attention
 for each event                   accept, receive up to 1 MB, or send up to 2 MB
 collect_finished                 take replies from the workers, start sending them
-check_waiting                    parked fetches: data arrived, or time is up?
+check_waiting                    parked requests: is there something now, or is time up?
 check_stalled                    cut off clients that stand still in the middle
 sweep                            remove closed connections
 ```
@@ -291,6 +322,8 @@ sweep                            remove closed connections
 - **Fairness.** After 1 MB in or 2 MB out, the next connection gets its turn.
 
 **The lost wake-up.** A fetch finds nothing. Before it is parked, a message arrives. Its wake-up finds nobody waiting, and the fetch sleeps although there is data. The solution: after parking, the network thread always checks the condition **once more** (`recheck_waiting_` in `collect_finished`).
+
+**Parking a produce.** With `--wait-for-followers`, a produce is parked as well. When a parked fetch wakes up, it is handled again from the start. A produce must not be, or its messages would be saved twice. So its `Wait` has a function `finish`, and only that is called.
 
 *Code:* [src/network/server.cpp](../src/network/server.cpp)
 
@@ -350,6 +383,7 @@ Only the owner of a partition may commit or report failures, and a connection ha
 | Lock | Protects | Held during slow work? |
 |---|---|---|
 | `Log::mutex_`, one per partition | segments, end of the log | during `pwrite`, and during a flush only when a segment is finished |
+| `Log::delete_mutex_`, one per partition | deleting segments, one thread at a time | yes, but only other deletions wait |
 | `OffsetStore::mutex_` | group progress | during `pwrite`, and while the file is replaced |
 | `GroupCoordinator::mutex_` | who owns which partition | no |
 | `TopicManager::create_mutex_` | creating topics, one at a time | yes, but only other creations wait |
@@ -357,10 +391,13 @@ Only the owner of a partition may commit or report failures, and a connection ha
 | `Server::finished_mutex_` | replies from the workers | no |
 | `WorkerPool::mutex_` | the job queue | no |
 | `Broker::Impl::background_mutex` | the signal to stop | no |
+| `ConfirmedEnd::mutex_`, one per partition | how far the followers are | no |
+| `ConnectedFollowers::mutex_` | which followers are connected | no |
+| `Follower::Impl::mutex` | the signal to stop, the last problem printed | no |
 
-- **No deadlock:** `create_mutex_` and `topics_mutex_` are the only two that are held at the same time, always in this order.
+- **No deadlock:** only two pairs are ever held at the same time, always in this order: `create_mutex_`, then `topics_mutex_`, and `delete_mutex_`, then the `mutex_` of the same log.
 - **Connections need no lock**, because only the network thread touches them. While a worker has a request, the network thread leaves that request's memory alone.
-- **The end of the log** is also an atomic number (`readable_offset_`), so that checking parked fetches does not need the partition's lock.
+- **The end of the log** is also an atomic number (`readable_offset_`), and so is the confirmed end. Checking parked requests therefore needs no partition's lock.
 
 ## 2.11 When something goes wrong
 
@@ -377,7 +414,42 @@ Only the owner of a partition may commit or report failures, and a connection ha
 | Too many open files | stops accepting for 100 ms, then tries again |
 | `SIGTERM` or Ctrl-C | finishes the requests it has started, closes all connections, flushes, ends |
 
-## 2.12 Default values
+## 2.12 Inside the follower and the leader
+
+**The follower** has one thread that asks for the list of topics twice a second, and up to four threads per topic that share its partitions. Each of them does this:
+
+```text
+repeat:
+    for each partition: next = end of my log, checksum = that of my last record
+    fetch from `next`                              waits up to 1 s if there is nothing new
+    for each partition in the answer:
+        records:                append them as they are; then the next fetch reports them
+        my `next` is deleted:   delete my old records, continue at the leader's oldest
+        my log is longer,
+        or the checksum differs: stop copying this partition, delete nothing, say so
+```
+
+`Log::append_copy` checks every checksum and that the offsets continue without a gap, before anything is written. Deleting and starting over (`Log::restart_at`) removes the oldest file first and flushes the folder after each one, so that a crash in the middle never leaves a hole.
+
+**The leader** does this for every position in a follower's fetch:
+
+```text
+compare its checksum with that of my record before `offset`      different: error 17
+saved_by(follower, offset):
+    lock
+        not beyond the confirmed end: remember nothing
+        position[follower] = offset
+        if at least N followers are beyond the confirmed end:
+            confirmed end = the N-th largest position
+    unlock
+if something was confirmed: wake the parked producers and consumers
+```
+
+**Why must a waiting producer not hold a worker thread?** With 16 workers and 16 waiting producers, nobody would be left to handle the follower's next fetch, which is what they are all waiting for. The test `ManyWaitingProducersDoNotHoldUpTheFollower` has 40 producers.
+
+*Code:* [src/broker/follower.cpp](../src/broker/follower.cpp), [src/broker/follower_progress.cpp](../src/broker/follower_progress.cpp), `note_follower` in [src/broker/broker.cpp](../src/broker/broker.cpp)
+
+## 2.13 Default values
 
 | Setting | Value | Setting | Value |
 |---|---|---|---|
@@ -388,6 +460,7 @@ Only the owner of a partition may commit or report failures, and a connection ha
 | Flush interval | 200 ms | Fetch, in total | at most 16 MiB |
 | Retention | off | Longest wait of a fetch | 60 s |
 | Attempts per message | 5 | First retry pause | 1 s |
+| Followers to wait for | 0 | Longest wait for them | 10 s |
 
 ---
 
@@ -397,9 +470,10 @@ Only the owner of a partition may commit or report failures, and a connection ha
 
 | Method | What it finds | Result |
 |---|---|---|
-| 207 tests, run three times: optimised, with AddressSanitizer + UndefinedBehaviorSanitizer, with ThreadSanitizer | wrong results, memory errors, data races | all pass |
-| `kill -9` at random moments, restart, check every confirmed message | messages lost in a crash | 450 kills, 240,324 confirmed messages, none lost |
-| Simulated power failure after every single change to a file | a wrong order of writes and flushes | 388,056 possible disks, every one starts and keeps what was promised |
+| 261 tests, run three times: optimised, with AddressSanitizer + UndefinedBehaviorSanitizer, with ThreadSanitizer | wrong results, memory errors, data races | all pass |
+| `kill -9` at random moments, restart, check every confirmed message | messages lost in a crash | 450 kills, 142,583 confirmed messages, none lost |
+| The same with a leader and a follower; again and again the leader's folder is deleted and the follower takes over | messages that were confirmed too early, or shown to a consumer too early | 1,620 kills, 285 lost disks, 92,464 confirmed messages, none lost |
+| Simulated power failure after every single change to a file | a wrong order of writes and flushes | 509,994 possible disks, every one starts and keeps what was promised |
 | Log cut off at every byte, and every single byte damaged | mistakes in the recovery | pass |
 | Disk errors on purpose: failed writes, failed flushes, full disk | wrong handling of errors | pass |
 | Fuzzing with libFuzzer: more than a million invented requests, about 100,000 damaged logs | crashes that nobody thought of | nothing found so far |
@@ -407,7 +481,7 @@ Only the owner of a partition may commit or report failures, and a connection ha
 
 GitHub Actions repeats these for every push, with shorter crash tests, and also checks the demo, the Docker image and the formatting.
 
-**How do you know that a test can fail?** Several were tried against a deliberately broken version. For example, both fuzzers find a planted bug within seconds, and `WritersShareFlushes` fails with the first version of group commit.
+**How do you know that a test can fail?** Several were tried against a deliberately broken version. For example, both fuzzers find a planted bug within seconds, and `WritersShareFlushes` fails with the first version of group commit. The replication code was broken in 27 places, one at a time, and each time at least one test failed.
 
 *Code:* [tests/](../tests), [fuzz/](../fuzz), [.github/workflows/ci.yml](../.github/workflows/ci.yml)
 
@@ -432,13 +506,16 @@ One laptop, plugged in: Intel i5-12500H, Samsung NVMe SSD, Ubuntu 24.04 in WSL2.
 | `sendfile()`, fetches of 4 MB | 2.6 GB/s, 0.41 CPU seconds per GB | 9.5 GB/s, 0.12 CPU seconds per GB |
 | Segments, opening a partition of 1 GB | 0.82 s | 0.06 s |
 
+**Waiting for a follower** is a price and not a gain. With `--fsync always` and 4 producers that send single messages, a request takes 3.7 ms without a follower and 6.9 ms with `--wait-for-followers 1`. All brokers were on the same laptop.
+
 ## 3.3 Say it precisely
 
 A number without its conditions is easy to attack in an interview. These are the differences that matter:
 
 | Not correct | Correct |
 |---|---|
-| "a distributed message broker" | a message broker for one machine |
+| "a distributed message broker" | a message broker with leader-follower replication. The roles are fixed; there is no leader election and no automatic failover |
+| "highly available" | it keeps a second copy; a person has to switch over |
 | "a Kafka clone", "compatible with Kafka" | inspired by Kafka, with its own protocol and far fewer features |
 | "exactly-once" | at-least-once: nothing confirmed is lost, but repeats are possible |
 | "3 million messages per second", nothing else | 3.1 million per second in batches of 500 messages of 100 bytes, flushed every 200 ms. With a flush before every answer, 583,000. |
@@ -472,12 +549,15 @@ Answer aloud first. The section in brackets has the answer.
 11. What is a lost wake-up, and how is it avoided here? (2.6)
 12. Retention deletes a file while it is being sent to a consumer. Why does this work? (2.1)
 13. Where could a deadlock happen, and why does it not? (2.10)
+14. Three followers have everything before 50, 47 and 40, and `--wait-for-followers` is 2. How far may consumers read, and why not further? (1.10)
+15. Why does waiting for one follower take about twice as long, and why does a second follower add so little? (1.10, [EVALUATION.md](EVALUATION.md#6-waiting-for-a-follower))
+16. A follower has more messages than its leader. How can that happen, and why does it not simply delete them? (1.10, [REPLICATION.md](REPLICATION.md#longer-or-different-why-the-copy-is-not-simply-cut))
 
 **Going further** (none of this is built)
 
-14. What limits the speed of a single partition? *One lock: encoding, checksums and the write happen one request at a time. More partitions help, because each has its own lock.*
-15. How would you add a second machine? *Followers copy the log of each partition. A message counts as saved when enough of them have it. Choosing a new leader after a failure is the hard part; Raft is a common answer.*
-16. How would you avoid duplicates from producers? *Give each producer an id and number its batches. The broker remembers the last number per producer and partition, and ignores repeats.*
+17. What limits the speed of a single partition? *One lock: encoding, checksums and the write happen one request at a time. More partitions help, because each has its own lock.*
+18. How would you choose a new leader automatically? *The servers have to agree on one, even when some of them cannot reach each other. Each time in office gets a number, and a server with a newer number does not accept an old leader any more. Only a server that has every confirmed message may win. Raft describes how to do this.*
+19. How would you avoid duplicates from producers? *Give each producer an id and number its batches. The broker remembers the last number per producer and partition, and ignores repeats.*
 
 **Exercises in the code**
 

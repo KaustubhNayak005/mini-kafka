@@ -237,6 +237,32 @@ TEST_F(DiskFault, AFailedFlushReachesEveryoneWaitingForIt) {
     EXPECT_EQ(log.end_offset(), 0u) << "nobody may read what was never saved";
 }
 
+// The end of its log is what a follower will report to the leader. It must not
+// claim a record that its disk does not have.
+TEST_F(DiskFault, ACopyCountsOnlyOnceItIsOnTheDisk) {
+    const TempDir leader_dir;
+    Log leader(leader_dir.path(), options(FsyncMode::kNever));
+    append(leader, 20);
+    append(leader, 20);
+    const auto from = [&](uint64_t offset) { return read_slice(leader.read(offset, 1).data); };
+
+    Log follower(dir_.path(), options(FsyncMode::kAlways));
+    std::optional<uint64_t> end_during_flush;
+    on_fdatasync = [&](int) {
+        end_during_flush = follower.end_offset();
+        return 0;
+    };
+    EXPECT_EQ(follower.append_copy(from(0)), 1u);
+    EXPECT_EQ(end_during_flush, 0u);
+    EXPECT_EQ(follower.end_offset(), 1u);
+
+    on_fdatasync = [](int) { return fail(EIO); };
+    EXPECT_EQ(error_of([&] { follower.append_copy(from(1)); }), ErrorCode::kStorage);
+    EXPECT_EQ(follower.end_offset(), 1u);
+    work_again();
+    EXPECT_EQ(error_of([&] { follower.append_copy(from(1)); }), ErrorCode::kStorage) << "stopped until a restart";
+}
+
 // Half of a batch is in the file and cannot be removed again. Anything written
 // after it would be mixed up with it, so the partition has to stop.
 TEST_F(DiskFault, AWriteThatCannotBeUndoneStopsThePartition) {

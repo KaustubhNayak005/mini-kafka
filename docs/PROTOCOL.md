@@ -75,6 +75,8 @@ The response body is empty. A topic has 1 to 1,024 partitions. Names of topics a
 
 The request body is empty. Response: `list of TopicInfo`.
 
+A follower adds its number as a `u64` (see [Followers](#followers)).
+
 ### 3 DescribeTopic
 
 Request: name `str`. Response: one TopicInfo.
@@ -96,7 +98,7 @@ Request:
 
 A record can have at most 1,000 headers, and its key, value and headers together may not be larger than the broker's `--max-message-bytes` (1 MiB by default). If one record is refused, nothing is saved.
 
-Response: base offset `u64`. The first record got this offset, and the others follow in order. With `--fsync always` the answer is sent only when the records are on the disk.
+Response: base offset `u64`. The first record got this offset, and the others follow in order. With `--fsync always` the answer is sent only when the records are on the disk, and with `--wait-for-followers` only when enough followers have saved them too. That wait ends after `--follower-timeout-ms` with error 16.
 
 The records of one request are written together, but a crash during the write can leave only the first few of them. The client then gets no answer.
 
@@ -120,7 +122,7 @@ Response, a list of:
 | partition | `u32` | |
 | error | `u16` | for this partition only, usually 7 (offset out of range) |
 | start offset | `u64` | oldest message still stored |
-| end offset | `u64` | one past the newest readable message |
+| end offset | `u64` | one past the newest readable message. With `--wait-for-followers`, messages that are not confirmed yet are not readable. Together with error 7 it is the end of everything that is saved, so that a consumer whose messages are not confirmed again yet after a restart of the broker is not told to go back |
 | records | `bytes` | [records](#record), back to back |
 
 **The last record may be cut off**, because the broker stops at the size limit rather than looking for a record boundary. Ignore an incomplete record at the end and ask for it again. The first record is always complete, even if it alone is larger than max bytes, so a reader always gets ahead.
@@ -210,6 +212,29 @@ Request: group `str`, topic `str`. Response, a list of:
 | end offset | `u64` | |
 | owned | `bool` | a consumer is connected for it |
 
+## Followers
+
+A follower is a broker that copies another one, its leader (see [REPLICATION.md](REPLICATION.md)). To the leader it is a client that uses two of the requests above and adds something at the end of each. Everybody else leaves that out, so clients that know nothing about followers keep working.
+
+**Its number** is a random `u64` that it makes up once and keeps in its data folder. It is never 0. The leader uses it to recognise a follower that connects again, or that has several connections.
+
+**ListTopics** with the number tells the leader that a follower is there. It counts as connected until all connections that sent its number are closed.
+
+**Fetch** gets two more fields after the positions:
+
+| Field | Type | |
+|---|---|---|
+| follower | `u64` | its number |
+| checksums | list of `u32` | one for each position: the checksum of the follower's last record, the one just before that offset. 0 if it has no record there |
+
+Asking for an offset then also means **"I have saved everything before it"**. For a follower the leader does three things differently:
+
+- It sends everything it has saved, also what is not confirmed yet, and the end offset in the answer is the end of its log.
+- It compares the checksum with its own record before that offset. If they differ, that partition gets error 17 and the position does not count. Nothing is compared if the follower sent 0 or if the leader no longer has that record.
+- A position after the end of the leader's log gets error 7 and does not count either.
+
+A broker that is a follower itself answers Ping, ListTopics, DescribeTopic and ListOffsets. Everything else gets error 14.
+
 ## Record
 
 Fetch returns records exactly as they are stored on disk, so the broker can send them straight from the file. This is also the format of the `.log` files.
@@ -245,6 +270,10 @@ The length is at least 26 (an empty record) and at most 67,108,864 (64 MiB). Any
 | 11 | corrupt data | a stored record failed its checksum |
 | 12 | internal | a bug in the broker |
 | 13 | not owner | commit or nack without holding the partition; join first |
+| 14 | not the leader | this broker is a follower; the message names its leader |
+| 15 | too few followers | fewer are connected than must have a message. Nothing was saved |
+| 16 | not confirmed in time | the messages are saved on the leader, but not yet by enough followers. They may still be confirmed later |
+| 17 | logs differ | only for a follower and for one partition: its last record is not the one the leader has there |
 
 After an error the connection can still be used, except when the two sides no longer understand each other:
 

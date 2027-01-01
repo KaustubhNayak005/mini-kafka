@@ -94,20 +94,39 @@ uint64_t Log::append(std::vector<Record>& records) {
             encode_record(encoded, record);
         }
 
-        if (segments_.back()->size() > 0 && segments_.back()->size() + encoded.size() > options_.segment_bytes) {
-            roll_locked();
-        }
-        try {
-            segments_.back()->append(encoded, records.size());
-        } catch (const Error&) {
-            failed_ = segments_.back()->broken();
-            throw;
-        }
-        end = offset;
-        if (options_.fsync != FsyncMode::kAlways) set_readable_locked(end_mark_locked());
+        end = write_locked(encoded, records.size());
     }
     if (options_.fsync == FsyncMode::kAlways) sync_through(end);
     return base;
+}
+
+uint64_t Log::append_copy(std::string_view fetched) {
+    uint64_t end = 0;
+    {
+        std::lock_guard lock(mutex_);
+        throw_if_failed_locked();
+        end = segments_.back()->next_offset();
+        const GoodStart good = good_start(fetched, end);
+        if (good.records > 0) end = write_locked(fetched.substr(0, good.bytes), good.records);
+    }
+    if (options_.fsync == FsyncMode::kAlways) sync_through(end);
+    return end;
+}
+
+// Adds encoded records to the active segment, or to a new one if they no longer
+// fit. Returns the new end of the log.
+uint64_t Log::write_locked(std::string_view encoded, uint64_t record_count) {
+    if (segments_.back()->size() > 0 && segments_.back()->size() + encoded.size() > options_.segment_bytes) {
+        roll_locked();
+    }
+    try {
+        segments_.back()->append(encoded, record_count);
+    } catch (const Error&) {
+        failed_ = segments_.back()->broken();
+        throw;
+    }
+    if (options_.fsync != FsyncMode::kAlways) set_readable_locked(end_mark_locked());
+    return segments_.back()->next_offset();
 }
 
 void Log::roll_locked() {
@@ -193,33 +212,55 @@ size_t Log::segment_count() const {
     return segments_.size();
 }
 
-Log::ReadResult Log::read(uint64_t offset, uint64_t max_bytes) const {
+void Log::throw_if_outside_locked(uint64_t offset) const {
+    const uint64_t start = segments_.front()->base_offset();
+    if (offset >= start && offset <= readable_.offset) return;
+    throw Error(ErrorCode::kOffsetOutOfRange, "offset " + std::to_string(offset) + " is outside " +
+                                                  std::to_string(start) + ".." + std::to_string(readable_.offset));
+}
+
+// For a record that exists and may be read.
+Log::Place Log::place_locked(uint64_t offset) const {
+    const auto after = std::upper_bound(segments_.begin(), segments_.end(), offset,
+                                        [](uint64_t value, const auto& s) { return value < s->base_offset(); });
+    Place place;
+    place.segment = *std::prev(after);
+    place.hint = place.segment->index_floor(offset);
+    place.limit = place.segment->base_offset() == readable_.segment_base ? readable_.position : place.segment->size();
+    return place;
+}
+
+Log::ReadResult Log::read(uint64_t offset, uint64_t max_bytes, uint64_t before) const {
     ReadResult result;
-    std::shared_ptr<Segment> segment;
-    uint64_t hint = 0;
-    uint64_t limit = 0;
+    Place place;
+    std::optional<Place> stop;
     {
         std::lock_guard lock(mutex_);
+        throw_if_outside_locked(offset);
         result.start_offset = segments_.front()->base_offset();
         result.end_offset = readable_.offset;
-        if (offset < result.start_offset || offset > result.end_offset) {
-            throw Error(ErrorCode::kOffsetOutOfRange, "offset " + std::to_string(offset) + " is outside " +
-                                                          std::to_string(result.start_offset) + ".." +
-                                                          std::to_string(result.end_offset));
-        }
-        if (offset == result.end_offset) return result;
-
-        const auto after = std::upper_bound(segments_.begin(), segments_.end(), offset,
-                                            [](uint64_t value, const auto& s) { return value < s->base_offset(); });
-        segment = *std::prev(after);
-        hint = segment->index_floor(offset);
-        limit = segment->base_offset() == readable_.segment_base ? readable_.position : segment->size();
+        if (offset >= std::min(before, result.end_offset)) return result;
+        place = place_locked(offset);
+        if (before < result.end_offset) stop = place_locked(before);
     }
     // From here on we only look at bytes that can no longer change.
-    const uint64_t position = segment->find_position(offset, hint, limit);
-    const uint64_t length = std::max(max_bytes, segment->record_size_at(position));
-    result.data = segment->slice(position, std::min(length, limit - position));
+    const uint64_t position = place.segment->find_position(offset, place.hint, place.limit);
+    uint64_t end = place.limit;
+    if (stop && stop->segment == place.segment) end = stop->segment->find_position(before, stop->hint, stop->limit);
+    const uint64_t length = std::max(max_bytes, place.segment->record_size_at(position));
+    result.data = place.segment->slice(position, std::min(length, end - position));
     return result;
+}
+
+std::optional<uint32_t> Log::checksum_before(uint64_t offset) const {
+    Place place;
+    {
+        std::lock_guard lock(mutex_);
+        throw_if_outside_locked(offset);
+        if (offset == segments_.front()->base_offset()) return std::nullopt;
+        place = place_locked(offset - 1);
+    }
+    return place.segment->checksum_at(place.segment->find_position(offset - 1, place.hint, place.limit));
 }
 
 Record Log::read_one(uint64_t offset) const {
@@ -230,9 +271,10 @@ Record Log::read_one(uint64_t offset) const {
     return std::move(records.front());
 }
 
-size_t Log::enforce_retention(int64_t now) {
+size_t Log::enforce_retention(int64_t now, uint64_t before) {
     if (options_.retention_bytes < 0 && options_.retention_ms < 0) return 0;
 
+    std::lock_guard deleting(delete_mutex_);
     std::vector<std::shared_ptr<Segment>> expired;
     {
         std::lock_guard lock(mutex_);
@@ -252,7 +294,8 @@ size_t Log::enforce_retention(int64_t now) {
 
         uint64_t total = 0;
         for (const auto& segment : segments_) total += segment->size();
-        while (segments_.size() > 1 && segments_.front()->base_offset() < readable_.segment_base) {
+        while (segments_.size() > 1 && segments_.front()->base_offset() < readable_.segment_base &&
+               segments_[1]->base_offset() <= before) {
             const Segment& oldest = *segments_.front();
             const bool too_big = options_.retention_bytes >= 0 &&
                                  total - oldest.size() >= static_cast<uint64_t>(options_.retention_bytes);
@@ -270,6 +313,31 @@ size_t Log::enforce_retention(int64_t now) {
         sync_dir(dir_);
     }
     return expired.size();
+}
+
+void Log::restart_at(uint64_t offset) {
+    std::lock_guard deleting(delete_mutex_);
+    std::unique_lock lock(mutex_);
+    // A flush that is still running would report the old end when it is done.
+    flush_done_.wait(lock, [&] { return !flushing_; });
+    throw_if_failed_locked();
+    if (offset <= segments_.back()->next_offset()) {
+        throw Error(ErrorCode::kInvalidArgument, "a log can only start again after its end");
+    }
+    // The oldest first and one after the other, so that what is left after a
+    // power cut has no hole. Everybody has to wait for this, but it is rare.
+    try {
+        for (const auto& segment : segments_) {
+            segment->remove_files();
+            sync_dir(dir_);
+        }
+        segments_ = {Segment::create(dir_, offset, options_.index_interval_bytes)};
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+    set_readable_locked(end_mark_locked());
+    synced_offset_.store(offset, std::memory_order_release);
 }
 
 }  // namespace mk

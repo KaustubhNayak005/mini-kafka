@@ -225,6 +225,24 @@ A disk is not endless. **Retention** is the rule for deleting: "keep the last 10
 
 *Code:* `Log::enforce_retention`
 
+### 22. A second book in another house
+
+All the care so far protects one book on one shelf. If the shop burns down, the book is gone.
+
+So a second person in another house keeps a copy. They ask: "What is order 42?", write it down, and then ask: "What is order 43?" By asking for 43 they also say: "I have written down 42." Nobody has to say that separately.
+
+The shop with the real book is the **leader**, the person with the copy is a **follower**, and the whole idea is called **replication**. There can be several followers.
+
+Now there is a choice. When the cashier says "your order is safe", is it enough that it is in the shop's book? Or should the copy have it as well? Waiting for the copy takes longer, but then even a fire loses nothing that was promised. The setting is `--wait-for-followers`: 0 means do not wait, 1 means wait until one copy has it.
+
+If we wait, the cooks have to wait too. Imagine a cook starts on order 42 before the copy has it, and then the shop burns down. The copy ends at 41, and the next customer gets number 42. Now there are two different orders with the same number.
+
+And if the shop really burns down? Then somebody has to decide: "From today, the copy is the real book." In our project **a person** has to do this. Doing it automatically is hard: from the outside, a shop that burned down looks the same as a shop whose telephone is broken. If the copy opened while the old shop was still working, there would be two real books.
+
+*Without it:* one broken disk, and every message is gone.
+
+*Code:* `copy_topic` and `take` in `src/broker/follower.cpp`, `ConfirmedEnd` in `src/broker/follower_progress.cpp`. [REPLICATION.md](REPLICATION.md) has the whole story.
+
 ## Part 2: Experiments
 
 Build first (see [CONTRIBUTING.md](../CONTRIBUTING.md)). Then open two terminals in the project folder and run this in both, so that you can type the program names directly:
@@ -367,12 +385,64 @@ Compare the two `produce` lines. In one test on a laptop, sixteen producers toge
 
 Now stop the broker, start it with `--fsync never` added, and run both again. Everything is much faster. The difference is the price of "really on the disk".
 
-### Tidy up
+Stop this broker with Ctrl-C.
 
-Stop the broker with Ctrl-C and remove its folder:
+### Experiment 9: Lose a whole disk (step 22)
+
+This needs two brokers. In terminal 1, start a leader that waits for one follower:
 
 ```bash
-rm -r /tmp/learn
+minikafka-server --data-dir /tmp/learn-a --port 9092 --wait-for-followers 1
+```
+
+In terminal 2, try to save something:
+
+```bash
+minikafka topic create safe
+echo 'first' | minikafka produce safe
+```
+
+The leader refuses: "nothing was saved: 1 follower(s) must have each message, but 0 are connected". It will not promise something that it cannot keep. So start a follower in a **third** terminal (run the `export` line there first):
+
+```bash
+minikafka-server --data-dir /tmp/learn-b --port 9093 --follow 127.0.0.1:9092
+```
+
+In terminal 2 again:
+
+```bash
+printf 'one\ntwo\nthree\n' | minikafka produce safe
+echo 'x' | minikafka --port 9093 produce safe
+```
+
+The first line works now. The second one is refused: a follower only keeps a copy.
+
+Now the disaster. Stop **both** brokers with Ctrl-C, and delete everything that the leader had:
+
+```bash
+rm -r /tmp/learn-a
+```
+
+Start the follower again in terminal 3, but without `--follow`, and with the leader's port. From now on it is the real one:
+
+```bash
+minikafka-server --data-dir /tmp/learn-b --port 9092
+```
+
+```bash
+minikafka consume safe --from-beginning --exit-when-idle 500 --details
+```
+
+All three messages are there, with the same offsets.
+
+**Question:** what could have happened without `--wait-for-followers 1`?
+
+### Tidy up
+
+Stop the brokers with Ctrl-C and remove their folders:
+
+```bash
+rm -r /tmp/learn /tmp/learn-b
 ```
 
 ## Part 3: Reading the code
@@ -393,7 +463,8 @@ Read in this order. Each file only needs the ones before it. The tests next to t
 | 10 | `src/broker/offset_store.cpp`, `group_coordinator.cpp` | who is where; retries | `group_coordinator_test.cpp` |
 | 11 | `src/broker/broker.cpp` | everything put together | `broker_test.cpp` |
 | 12 | `client/producer.cpp`, `client/consumer.cpp` | the other side | `client_test.cpp` |
-| 13 | `tests/crash_test.cpp`, `tests/power_failure_test.cpp` | how to prove a promise | |
+| 13 | `src/broker/follower_progress.cpp`, `follower.cpp` | how far everybody has it; the loop fetch, save, fetch | `follower_progress_test.cpp`, `replication_test.cpp` |
+| 14 | `tests/crash_test.cpp`, `tests/power_failure_test.cpp`, `tests/replication_crash_test.cpp` | how to prove a promise | |
 
 **A good exercise:** choose one function, such as `check_record`. Read its test, delete the function's body, and write it again yourself until the tests pass. You will remember it far better than after reading it five times. `git restore <file>` brings the original back.
 
@@ -425,8 +496,14 @@ Yes, in two ways: the producer sends it again because the answer was lost, or th
 **In which order are the dead letter and the commit written, and why?**
 First the dead letter, flushed to disk, then the commit. A crash in between gives a duplicate. The other way round it would give a loss.
 
-**How would you add a second machine?**
-Followers copy each partition's log, and a message counts as saved when enough of them have it. The hard part is choosing a new leader when one fails; Raft is the usual answer.
+**What happens if the leader's disk breaks?**
+With `--wait-for-followers 1` or more, every confirmed message is on a follower too, at the same offset. A person starts that follower without `--follow`, and it is the new leader. Without waiting, the last messages can be missing.
+
+**How does the leader know what a follower has saved?**
+From its next question. A follower asks for offset 43 only after it has saved everything before 43.
+
+**Why does nothing take over automatically?**
+From the outside, a dead leader and a broken cable look the same. If a follower took over while the old leader was still working, both would give the same offsets to different messages. Avoiding that needs a majority of servers that agree, as in Raft. I left it out on purpose.
 
 **What would you improve first?**
 Automatic assignment in groups, so that the others take over when a consumer fails. Then numbered producers, to avoid duplicates from retries.

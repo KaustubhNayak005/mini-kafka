@@ -203,6 +203,13 @@ struct Disk {
         contents.replace(change.position + from, to - from, change.data, from, to - from);
     }
     void change_file(const Change& change) { change_file(change, 0, change.data.size()); }
+
+    void put_into(const fs::path& dir) const {
+        for (const auto& [name, file] : folder) {
+            const auto contents = files.find(file);
+            write_file(dir / name, contents != files.end() ? contents->second : "");
+        }
+    }
 };
 
 // What is certain and what is not at one moment.
@@ -283,6 +290,7 @@ struct Case {
     FsyncMode fsync;
     bool killed_first;
     bool retention;
+    bool copied = false;  // the records arrive as on a follower, already numbered
 };
 
 void PrintTo(const Case& c, std::ostream* out) {
@@ -316,7 +324,16 @@ protected:
                 for (int i = 0; i < 14; ++i) {
                     std::vector<Record> batch(1 + random() % 3);
                     for (Record& r : batch) r.value = std::to_string(random()) + std::string(random() % 90, 'v');
-                    log.append(batch);
+                    if (GetParam().copied) {
+                        std::string fetched;
+                        for (size_t k = 0; k < batch.size(); ++k) {
+                            batch[k].offset = log.end_offset() + k;
+                            encode_record(fetched, batch[k]);
+                        }
+                        log.append_copy(fetched);
+                    } else {
+                        log.append(batch);
+                    }
                     promise();
                     if (GetParam().retention && random() % 4 == 0) {
                         // The old segments may go from here on, even if the kill
@@ -343,10 +360,7 @@ protected:
     static void start_on(const Disk& disk, const Moment& moment, const LogOptions& options,
                          const std::vector<std::string>& values) {
         const TempDir dir;
-        for (const auto& [name, file] : disk.folder) {
-            const auto contents = disk.files.find(file);
-            write_file(dir.path() / name, contents != disk.files.end() ? contents->second : "");
-        }
+        disk.put_into(dir.path());
         Log log(dir.path(), options);
         ASSERT_LE(log.start_offset(), moment.start) << "lost the beginning";
         // Without fsync the newest records may be gone, but never any before them.
@@ -397,6 +411,77 @@ TEST_P(PowerFailure, LeavesAWorkingLog) {
     std::cout << "[ power    ] " << disks << " possible disks, all good\n";
 }
 
+// A follower that is too far behind deletes all it has and goes on further up.
+// Wherever that is interrupted, what is left must be a log without a hole, and
+// the follower must be able to finish.
+TEST(PowerFailureOnAFollower, StartingOverLeavesNoHole) {
+    constexpr uint64_t kOldEnd = 20;
+    constexpr uint64_t kNewStart = 50;
+    LogOptions options;
+    options.segment_bytes = 300;
+    options.index_interval_bytes = 80;
+    const auto copy_one = [](Log& log) {
+        Record record = make_record("message " + std::to_string(log.end_offset()) + std::string(40, '.'));
+        record.offset = log.end_offset();
+        std::string fetched;
+        encode_record(fetched, record);
+        log.append_copy(fetched);
+    };
+    const auto expect_good = [](const Log& log) {
+        for (uint64_t i = log.start_offset(); i < log.end_offset(); ++i) {
+            ASSERT_TRUE(log.read_one(i).value.starts_with("message " + std::to_string(i) + "."));
+        }
+    };
+
+    const TempDir used;
+    Recorder recorder(used.path());
+    g_recorder = &recorder;
+    size_t deleting_from = 0;
+    size_t finished = 0;
+    {
+        Log log(used.path(), options);
+        while (log.end_offset() < kOldEnd) copy_one(log);
+        ASSERT_GT(log.segment_count(), 3u);
+        deleting_from = recorder.changes.size();
+        log.restart_at(kNewStart);
+        finished = recorder.changes.size();
+        while (log.end_offset() < kNewStart + 10) copy_one(log);
+    }
+    g_recorder = nullptr;
+
+    std::mt19937 random(1);
+    size_t disks = 0;
+    size_t half_way = 0;
+    Moment moment;
+    for (size_t i = 0; i < recorder.changes.size(); ++i) {
+        moment.add(recorder.changes[i]);
+        if (i + 1 < deleting_from) continue;  // the other tests cover that part
+        std::vector<Disk> possible{moment.nothing_more_arrived(), moment.everything_arrived()};
+        for (int n = 0; n < 10; ++n) possible.push_back(moment.something_arrived(random));
+        for (size_t n = 0; n < possible.size(); ++n) {
+            SCOPED_TRACE("power fails after change " + std::to_string(i + 1) + ", disk " + std::to_string(n));
+            const TempDir dir;
+            possible[n].put_into(dir.path());
+            Log log(dir.path(), options);
+            ASSERT_NO_FATAL_FAILURE(expect_good(log));
+            if (i + 1 >= finished) {
+                ASSERT_EQ(log.start_offset(), kNewStart);
+            } else if (log.start_offset() != kNewStart) {
+                // All of the old end, or nothing at all.
+                ASSERT_TRUE(log.end_offset() == kOldEnd || log.end_offset() == 0) << log.end_offset();
+                if (log.start_offset() > 0) ++half_way;
+                log.restart_at(kNewStart);
+            }
+            copy_one(log);
+            ASSERT_EQ(log.start_offset(), kNewStart);
+            ASSERT_NO_FATAL_FAILURE(expect_good(log));
+            ++disks;
+        }
+    }
+    EXPECT_GT(half_way, 0u) << "never interrupted in the middle";
+    std::cout << "[ power    ] " << disks << " possible disks, all good\n";
+}
+
 constexpr Case kCases[] = {
     {"Always", FsyncMode::kAlways, false, false},
     {"AlwaysAfterAKill", FsyncMode::kAlways, true, false},
@@ -404,6 +489,8 @@ constexpr Case kCases[] = {
     {"AlwaysWithDeletingAfterAKill", FsyncMode::kAlways, true, true},
     {"Never", FsyncMode::kNever, false, false},
     {"NeverWithDeletingAfterAKill", FsyncMode::kNever, true, true},
+    {"AlwaysOnAFollower", FsyncMode::kAlways, false, false, true},
+    {"AlwaysOnAFollowerAfterAKill", FsyncMode::kAlways, true, false, true},
 };
 INSTANTIATE_TEST_SUITE_P(Fsync, PowerFailure, testing::ValuesIn(kCases),
                          [](const auto& test) { return test.param.name; });

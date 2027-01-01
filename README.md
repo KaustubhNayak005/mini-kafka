@@ -2,12 +2,13 @@
 
 [![CI](https://github.com/KaustubhNayak005/mini-kafka/actions/workflows/ci.yml/badge.svg)](https://github.com/KaustubhNayak005/mini-kafka/actions/workflows/ci.yml)
 
-A message broker for one machine, written from scratch in C++20 for Linux. Programs send it messages, it writes them to an append-only log on disk, and other programs read them later, at their own pace, and continue where they stopped.
+A small message broker, written from scratch in C++20 for Linux. Programs send it messages, it writes them to an append-only log on disk, and other programs read them later, at their own pace, and continue where they stopped. A second server can keep a copy of everything.
 
 It has no dependencies apart from Linux and the C++ standard library (GoogleTest is only used for the tests).
 
-- **Crash-safe, and tested that way.** One test kills the real server with `kill -9` at random moments, restarts it and checks every message that was confirmed: 450 kills, 240,324 confirmed messages, none lost. Another one simulates power failures and starts the log on every disk they could leave behind: 388,056 disks, nothing lost that was promised.
+- **Crash-safe, and tested that way.** One test kills the real server with `kill -9` at random moments, restarts it and checks every message that was confirmed: 450 kills, 142,583 confirmed messages, none lost. Another one simulates power failures and starts the log on every disk they could leave behind: 509,994 disks, nothing lost that was promised.
 - **Retries and a dead-letter topic.** A message that a consumer cannot handle is tried again after 1, 2, 4... seconds, and finally moved to `<topic>.dlq` with the reason attached. The rest of the queue is not blocked for ever, and nothing disappears.
+- **Replication, with fixed roles.** A follower copies the leader's logs with the same offsets. With `--wait-for-followers 1`, a message is confirmed only when both servers have it. In the test, both are killed at random moments and the leader's disk is deleted again and again: 1,620 kills, 285 lost disks, 92,464 confirmed messages, none lost. There is no automatic failover: a person has to switch over.
 - **Fast where it matters, and measured.** One `epoll` thread for all connections, group commit so that producers share each `fsync`, `sendfile` so that messages go from the file to the network without being copied through the broker. [docs/EVALUATION.md](docs/EVALUATION.md) compares each of these decisions with the simpler alternative.
 
 New to all this? [docs/LEARN.md](docs/LEARN.md) explains every idea from zero, with experiments to try. [docs/HLD-LLD.md](docs/HLD-LLD.md) shows the high-level and low-level design in pictures, with questions to check yourself.
@@ -80,6 +81,7 @@ flowchart LR
     end
     T --> L[(Log segments<br/>+ sparse index)]
     G --> O[(Committed offsets)]
+    F[Follower<br/>a second broker] -->|TCP, copies the logs| N
 ```
 
 Every partition is a folder of segment files. A record is a length, a CRC32C checksum and the message, and looks the same on disk and on the network. After a crash, the broker checks the last segment record by record and cuts it off at the first incomplete one.
@@ -89,11 +91,24 @@ Every partition is a folder of segment files. A record is a length, a CRC32C che
 | [`src/storage`](src/storage) | the log: records, segments, index, recovery, retention |
 | [`src/network`](src/network) | epoll loop, worker threads, `sendfile`, long polling |
 | [`src/protocol`](src/protocol) | the binary protocol |
-| [`src/broker`](src/broker) | topics, consumer groups, retries, dead letters |
+| [`src/broker`](src/broker) | topics, consumer groups, retries, dead letters, followers |
 | [`client`](client), [`cli`](cli), [`bench`](bench) | client library, command-line tool, benchmark and experiments |
 | [`tests`](tests), [`fuzz`](fuzz) | tests and fuzzers |
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the reasons for it, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes every byte.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the reasons for it, [docs/REPLICATION.md](docs/REPLICATION.md) everything about followers, and [docs/PROTOCOL.md](docs/PROTOCOL.md) every byte.
+
+## Keep a copy on a second server
+
+```bash
+build/release/minikafka-server --data-dir a --port 9092 --wait-for-followers 1    # the leader
+build/release/minikafka-server --data-dir b --port 9093 --follow 127.0.0.1:9092   # a follower
+```
+
+Clients only talk to the leader. If it is lost, make sure that it stays off, and start the follower's folder without `--follow`. [docs/REPLICATION.md](docs/REPLICATION.md) says what happens when a follower restarts, falls too far behind, or has something else than its leader.
+
+Waiting for a follower costs about half the speed with `--fsync always`, because each message then waits for two disks, one after the other:
+
+![A request takes about twice as long when it waits for a follower](docs/results/followers.svg)
 
 ## Numbers
 
@@ -130,22 +145,26 @@ To measure your own machine, start a broker and run `build/release/minikafka-ben
 
 The crash tests with `kill -9` check the "broker killed" column. The "power failure" column is checked with a simulated disk. No real plug was pulled, so it still rests on `fdatasync` and the disk keeping their word.
 
-Left out on purpose: replication to other machines, automatic rebalancing of consumer groups, exactly-once delivery, passwords and encryption. The broker only listens on `127.0.0.1` unless told otherwise; do not open it to a network you do not trust. It does not speak Kafka's own protocol.
+All of this is about one server. Against the loss of a whole disk there is only a copy: with `--wait-for-followers 1`, every confirmed message is on a second server too.
+
+Left out on purpose: automatic failover (choosing a new leader without a person), automatic rebalancing of consumer groups, exactly-once delivery, passwords and encryption. The broker only listens on `127.0.0.1` unless told otherwise; do not open it to a network you do not trust. It does not speak Kafka's own protocol.
 
 ## Tests
 
-207 tests, all of them also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer:
+261 tests, all of them also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer:
 
 - every layer on its own, and everything together over real connections
 - the log cut off at every possible byte, and with every single byte damaged
 - random bytes sent to the decoders, and two fuzzers that search for inputs that break them or the recovery
 - the real server killed at random moments, also in the middle of retries
+- a leader and a follower, both killed at random moments, and the leader's disk deleted for good
 - a disk that fails, fills up or loses power at the worst moment
 - clients that are slow, greedy, silent or gone
 
 ```bash
 ctest --test-dir build/release --output-on-failure
 MK_CRASH_ROUNDS=500 build/release/tests/crash_test         # kill it more often
+MK_CRASH_ROUNDS=120 build/release/tests/replication_crash_test
 MK_POWER_RUNS=60 build/release/tests/power_failure_test     # try more broken disks
 ```
 

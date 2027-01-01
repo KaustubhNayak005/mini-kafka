@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <utility>
 
 #include "common/bytes.h"
 #include "common/error.h"
@@ -82,6 +83,10 @@ void tune(int fd) {
 
 void release(std::string& buffer) {
     std::string().swap(buffer);  // clear() would keep the memory
+}
+
+void drop_frame(std::string& buffer) {
+    if (buffer.capacity() > kSmallBuffer) release(buffer);
 }
 
 void watch(int epoll, int operation, int fd, uint32_t events, uint64_t tag) {
@@ -353,24 +358,31 @@ void Server::collect_finished() {
                 continue;
             }
             c.ready = std::move(f.reply.wait->ready);
+            c.finish = std::move(f.reply.wait->finish);
+            if (c.finish) drop_frame(c.frame_buffer);  // the request has been dealt with
             c.deadline = Clock::now() + f.reply.wait->limit;
             next_deadline_ = std::min(next_deadline_, c.deadline);
             waiting_.insert(c.id);
             // Data may have arrived between the handler looking and us
             // getting here, so look once more.
             recheck_waiting_ = true;
+            after_step(c);
         } else {
-            if (c.frame_buffer.capacity() > kSmallBuffer) release(c.frame_buffer);
-            c.output = std::move(f.reply.chunks);
-            c.output_index = 0;
-            c.output_sent = 0;
-            c.last_progress = now_;
-            c.close_after_send = f.reply.close;
-            send_output(c);
-            if (!c.dead && !stopping_) start_next(c);
+            take_reply(c, std::move(f.reply));
         }
-        if (!c.dead) after_step(c);
     }
+}
+
+void Server::take_reply(Connection& c, Reply reply) {
+    drop_frame(c.frame_buffer);
+    c.output = std::move(reply.chunks);
+    c.output_index = 0;
+    c.output_sent = 0;
+    c.last_progress = now_;
+    c.close_after_send = reply.close;
+    send_output(c);
+    if (!c.dead && !stopping_) start_next(c);
+    if (!c.dead) after_step(c);
 }
 
 void Server::check_waiting() {
@@ -395,7 +407,11 @@ void Server::check_waiting() {
         it = waiting_.erase(it);
         if (c.dead) continue;
         c.ready = nullptr;
-        dispatch(c, false);
+        if (const auto finish = std::exchange(c.finish, nullptr)) {
+            take_reply(c, finish());
+        } else {
+            dispatch(c, false);
+        }
     }
 }
 

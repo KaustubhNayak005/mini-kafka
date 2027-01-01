@@ -101,7 +101,12 @@ Log& Topic::partition(uint32_t number) const {
     return *partitions[number];
 }
 
-TopicManager::TopicManager(fs::path dir, LogOptions options) : dir_(std::move(dir)), options_(options) {
+uint64_t Topic::readable_end(uint32_t number) const {
+    return confirmed.empty() ? partitions[number]->end_offset() : confirmed[number]->end();
+}
+
+TopicManager::TopicManager(fs::path dir, LogOptions options, uint32_t wait_for_followers)
+    : dir_(std::move(dir)), options_(options), wait_for_followers_(wait_for_followers) {
     fs::create_directories(dir_);
     std::vector<std::string> names;
     for (const auto& entry : fs::directory_iterator(dir_)) {
@@ -132,6 +137,9 @@ std::shared_ptr<const Topic> TopicManager::open(const std::string& name, const p
     for (uint32_t p = 0; p < config.partitions; ++p) {
         topic->partitions.push_back(std::make_unique<Log>(dir_ / name / std::to_string(p), options_));
         const Log& log = *topic->partitions.back();
+        if (wait_for_followers_ > 0) {
+            topic->confirmed.push_back(std::make_unique<ConfirmedEnd>(wait_for_followers_, log.start_offset()));
+        }
         if (log.truncated_bytes() == 0) continue;
         const auto cut = static_cast<unsigned long long>(log.truncated_bytes());
         if (log.damaged_copy().empty()) {

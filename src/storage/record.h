@@ -60,4 +60,17 @@ Record decode_record(std::string_view buffer);
 // normal (the broker stops at a size limit) and is dropped. Damage throws.
 std::vector<Record> decode_records(std::string_view buffer);
 
+// The part of some fetched bytes that a follower may save.
+struct GoodStart {
+    size_t bytes = 0;
+    uint64_t records = 0;
+};
+
+// What a follower checks before it saves what the leader sent. Counts how many
+// records from the start of `fetched` are complete, undamaged and numbered
+// next_offset, next_offset + 1, and so on. The first one that is not ends the
+// good part, and the follower asks for it again. Throws kCorruptData if
+// already the first record is bad, because then there is nothing to save.
+GoodStart good_start(std::string_view fetched, uint64_t next_offset);
+
 }  // namespace mk

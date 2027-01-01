@@ -63,7 +63,7 @@ void check(std::string_view bytes) {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (size == 0) return 0;
     const std::string_view bytes(reinterpret_cast<const char*>(data) + 1, size - 1);
-    switch (data[0] % 20) {
+    switch (data[0] % 21) {
         case 0:
             accepted([&] {
                 ByteReader r(bytes);
@@ -93,6 +93,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         case 16: check<DescribeGroupRequest>(bytes); break;
         case 17: check<DescribeGroupResponse>(bytes); break;
         case 18: accepted([&] { decode_records(bytes); }); break;
+        case 19: check<ListTopicsRequest>(bytes); break;
         default: check<TopicInfo>(bytes); break;
     }
     return 0;

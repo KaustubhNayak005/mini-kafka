@@ -246,6 +246,14 @@ uint64_t Segment::record_size_at(uint64_t position) const {
     return kRecordPrefix + load_le<uint32_t>(length.data());
 }
 
+uint32_t Segment::checksum_at(uint64_t position) const {
+    std::array<char, 4> checksum{};
+    if (pread_up_to(log_fd_.get(), checksum.data(), checksum.size(), position + 4) != checksum.size()) {
+        throw Error(ErrorCode::kCorruptData, "record is missing its checksum");
+    }
+    return load_le<uint32_t>(checksum.data());
+}
+
 FileSlice Segment::slice(uint64_t position, uint64_t length) const {
     return {shared_from_this(), log_fd_.get(), position, length};
 }
