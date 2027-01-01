@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -29,6 +30,7 @@ constexpr milliseconds kLookForTopics{500};
 constexpr milliseconds kRetryPause{200};
 constexpr uint32_t kFetchWaitMs = 1'000;
 constexpr uint32_t kFetchBytes = 1024 * 1024;  // per partition
+constexpr uint32_t kCopiersPerTopic = 4;
 
 std::string text_of(uint64_t number) {
     return std::to_string(number);
@@ -58,7 +60,7 @@ uint64_t follower_number(const std::filesystem::path& data_dir) {
 }
 
 struct Follower::Impl {
-    // One partition being copied. Only its topic's thread touches it.
+    // One partition being copied. Only one thread touches it.
     struct Copy {
         uint32_t partition = 0;
         std::string name{};  // for messages
@@ -77,7 +79,9 @@ struct Follower::Impl {
         }
         stop_now.notify_all();
         if (finder.joinable()) finder.join();
-        for (auto& [name, thread] : copiers) thread.join();
+        for (auto& [name, threads] : copiers) {
+            for (std::thread& thread : threads) thread.join();
+        }
     }
 
     client::Client connect() const {
@@ -119,7 +123,11 @@ struct Follower::Impl {
     }
 
     void start_copying(const protocol::TopicInfo& info) {
-        if (copiers.contains(info.name)) return;
+        // Each of them flushes one partition after the other, so a single one
+        // would be slower than a leader that flushes several at once.
+        const uint32_t count = std::min(info.config.partitions, kCopiersPerTopic);
+        std::vector<std::thread>& threads = copiers[info.name];
+        if (threads.size() == count) return;
         const std::string what = "topic " + info.name.substr(0, 200);
         try {
             auto topic = topics.find(info.name);
@@ -127,16 +135,22 @@ struct Follower::Impl {
             if (topic->config != info.config) {
                 throw Error(ErrorCode::kInvalidArgument, "not copied, because it has other settings on the leader");
             }
-            copiers.emplace(info.name, std::thread([this, topic] { copy_topic(*topic); }));
+            while (threads.size() < count) {
+                const auto index = static_cast<uint32_t>(threads.size());
+                threads.emplace_back([this, topic, index, count] { copy_topic(*topic, index, count); });
+            }
             report(what, "");
         } catch (const std::exception& e) {
             report(what, e.what());
         }
     }
 
-    void copy_topic(const Topic& topic) {
+    // Copies every partition with partition % count == index, as if the threads
+    // were consumers of one group.
+    void copy_topic(const Topic& topic, uint32_t index, uint32_t count) {
+        const std::string what = "topic " + topic.name + " (" + text_of(index + 1) + " of " + text_of(count) + ")";
         std::vector<Copy> copies;
-        for (uint32_t p = 0; p < topic.partitions.size(); ++p) {
+        for (uint32_t p = index; p < topic.partitions.size(); p += count) {
             copies.push_back({p, topic.name + "/" + std::to_string(p), topic.partitions[p].get()});
         }
         client::Client client = connect();
@@ -162,15 +176,18 @@ struct Follower::Impl {
             }
             try {
                 const protocol::FetchResponse response = client.fetch(request);
-                report("topic " + topic.name, "");
+                report(what, "");
                 for (const protocol::FetchedPartition& fetched : response.partitions) {
-                    Copy& copy = copies.at(fetched.partition);
+                    Copy& copy = copies.at(fetched.partition / count);
+                    if (copy.partition != fetched.partition) {
+                        throw Error(ErrorCode::kInternal, "the leader sent a partition that nobody asked for");
+                    }
                     attempt(copy, [&] { take(copy, fetched); });
                 }
             } catch (const client::ConnectionError&) {
                 sleep(kRetryPause);  // find_topics() notices it too, and says so
             } catch (const std::exception& e) {
-                report("topic " + topic.name, e.what());
+                report(what, e.what());
                 sleep(kRetryPause);
             }
         }
@@ -233,7 +250,7 @@ struct Follower::Impl {
     std::atomic<bool> stopping{false};
     std::map<std::string, std::string> reported;
 
-    std::map<std::string, std::thread> copiers;  // by topic; only find_topics() adds to it
+    std::map<std::string, std::vector<std::thread>> copiers;  // by topic; only find_topics() adds to it
     std::thread finder;
 };
 
