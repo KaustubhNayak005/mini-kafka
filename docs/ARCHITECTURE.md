@@ -109,14 +109,18 @@ sequenceDiagram
     participant C as Producer C
     participant D as Disk
     A->>D: write, then fsync #1
-    Note over B,C: write their records while the disk is busy,<br/>then wait for the flush lock
+    Note over B,C: write their records while the disk is busy,<br/>then wait for the flush to end
     D-->>A: fsync #1 done
     B->>D: fsync #2 (covers B and C)
     D-->>B: fsync #2 done
-    Note over C: finds its record already flushed,<br/>returns without an fsync of its own
+    Note over B,C: both return at once
 ```
 
-The busier the partition, the more messages share one flush. Two locks make this work: one protects the log for the short time of a write, the other is held during the flush, so writing continues while the disk works.
+The busier the partition, the more messages share one flush. The log's lock is only held for the short time of a write, not during the flush, so writing continues while the disk works.
+
+Who waits, and how, matters more than it seems. At first there was a second lock around the flush. Everybody whose record was already safe still had to queue for that lock to find out, and new arrivals overtook them: 64 writers got only about 1.5 records into each flush. Now one thread flushes, the others wait on a condition variable, and everybody covered is released together. That brought about 30 records into each flush.
+
+Through the broker, at most one request per worker thread can wait for the disk, so the number of workers limits how many requests share a flush. Each of them can carry a whole batch.
 
 ### The readable end
 

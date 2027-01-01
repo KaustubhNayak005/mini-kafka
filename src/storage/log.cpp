@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <exception>
 
 #include "common/error.h"
 
@@ -133,31 +134,36 @@ void Log::roll_locked() {
 }
 
 // Makes every record before `offset` durable. This is a group commit: while
-// one thread waits for the disk, others append and queue on flush_mutex_, and
-// the next fsync covers all of them at once.
+// one thread waits for the disk, others append and wait for it, and the next
+// flush covers all of them at once. Everybody a flush has covered returns as
+// soon as it ends. With a mutex around the flush they would queue for it one
+// by one, only to find nothing left to do, and new arrivals would overtake them.
 void Log::sync_through(uint64_t offset) {
     if (synced_offset_.load(std::memory_order_acquire) >= offset) return;
-    std::lock_guard flush_lock(flush_mutex_);
-    if (synced_offset_.load(std::memory_order_acquire) >= offset) return;
+    std::unique_lock lock(mutex_);
+    flush_done_.wait(lock, [&] { return !flushing_ || failed_ || synced_offset_.load() >= offset; });
+    if (synced_offset_.load() >= offset) return;
+    throw_if_failed_locked();
 
-    std::shared_ptr<Segment> active;
-    Mark end;
-    {
-        std::lock_guard lock(mutex_);
-        throw_if_failed_locked();
-        active = segments_.back();
-        end = end_mark_locked();
-    }
+    flushing_ = true;
+    const std::shared_ptr<Segment> active = segments_.back();
+    const Mark end = end_mark_locked();
+    lock.unlock();
+    std::exception_ptr failure;
     try {
         active->sync();
-    } catch (const Error&) {
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    lock.lock();
+    flushing_ = false;
+    flush_done_.notify_all();  // they wake up once this function lets go of the lock
+    if (failure) {
         // After a failed fsync Linux may drop the data and report success next
         // time, so trying again would be a lie. Stop taking writes instead.
-        std::lock_guard lock(mutex_);
         failed_ = true;
-        throw;
+        std::rethrow_exception(failure);
     }
-    std::lock_guard lock(mutex_);
     // Linux reports a failed write once per open file. If a new segment was
     // started meanwhile, seal() flushed the same file and may have been told
     // about our failure instead of us.
@@ -229,15 +235,16 @@ size_t Log::enforce_retention(int64_t now) {
 
     std::vector<std::shared_ptr<Segment>> expired;
     {
-        std::lock_guard flush_lock(flush_mutex_);
         std::lock_guard lock(mutex_);
         if (failed_) return 0;
         const auto too_old = [&](const Segment& s) {
             return options_.retention_ms >= 0 && now - s.modified_ms() > options_.retention_ms;
         };
-        // A quiet topic would otherwise keep its last segment for ever.
+        // A quiet topic would otherwise keep its last segment for ever. Not during
+        // a flush, which could be told about a failure that this one then misses;
+        // the next round will do.
         const Mark end = end_mark_locked();
-        if (end.position > 0 && readable_.offset == end.offset && too_old(*segments_.back())) {
+        if (!flushing_ && end.position > 0 && readable_.offset == end.offset && too_old(*segments_.back())) {
             roll_locked();
             set_readable_locked(end_mark_locked());
             synced_offset_.store(end.offset, std::memory_order_release);

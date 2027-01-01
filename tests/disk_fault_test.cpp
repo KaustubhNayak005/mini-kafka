@@ -191,6 +191,52 @@ TEST_F(DiskFault, AConfirmedMessageCanBeReadAtOnce) {
     EXPECT_EQ(too_early, 0);
 }
 
+// While one flush is running, the messages of all other writers gather for the
+// next one. Without sharing, this would take 320 flushes.
+TEST_F(DiskFault, WritersShareFlushes) {
+    constexpr int kWriters = 16;
+    constexpr int kEach = 20;
+    Log log(dir_.path(), options(FsyncMode::kAlways, 1 << 20));
+    std::atomic<int> flushes{0};
+    on_fdatasync = [&](int) {
+        ++flushes;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return 0;
+    };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kWriters; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < kEach; ++i) append(log, 20);
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(log.end_offset(), static_cast<uint64_t>(kWriters * kEach));
+    EXPECT_LT(flushes, kWriters * kEach / 4);
+}
+
+TEST_F(DiskFault, AFailedFlushReachesEveryoneWaitingForIt) {
+    Log log(dir_.path(), options(FsyncMode::kAlways, 1 << 20));
+    std::atomic<int> written{0};
+    std::atomic<int> refused{0};
+    on_pwrite = [&](int fd, const void*, size_t, off_t) -> std::optional<ssize_t> {
+        if (path_of(fd).ends_with(".log")) ++written;
+        return std::nullopt;
+    };
+    on_fdatasync = [&](int) {
+        eventually([&] { return written >= 5; });
+        return fail(EIO);
+    };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 5; ++t) {
+        threads.emplace_back([&] {
+            if (error_of([&] { append(log, 20); }) == ErrorCode::kStorage) ++refused;
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(refused, 5);
+    EXPECT_EQ(log.end_offset(), 0u) << "nobody may read what was never saved";
+}
+
 // Half of a batch is in the file and cannot be removed again. Anything written
 // after it would be mixed up with it, so the partition has to stop.
 TEST_F(DiskFault, AWriteThatCannotBeUndoneStopsThePartition) {

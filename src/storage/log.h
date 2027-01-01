@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -91,9 +92,9 @@ private:
     const std::filesystem::path dir_;
     const LogOptions options_;
 
-    // Lock order: flush_mutex_ before mutex_.
-    std::mutex flush_mutex_;
     mutable std::mutex mutex_;
+    bool flushing_ = false;  // a thread is in sync_through(), waiting for the disk
+    std::condition_variable flush_done_;
     std::vector<std::shared_ptr<Segment>> segments_;  // oldest first; the last is being written
     Mark readable_;
     bool failed_ = false;
