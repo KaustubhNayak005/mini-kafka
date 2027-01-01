@@ -6,11 +6,11 @@ A message broker for one machine, written from scratch in C++20 for Linux. Progr
 
 It has no dependencies apart from Linux and the C++ standard library (GoogleTest is only used for the tests).
 
-- **Crash-safe, and tested that way.** One test kills the real server with `kill -9` at random moments, restarts it and checks every message that was confirmed: 450 kills, 262,558 confirmed messages, none lost. Another one simulates power failures and starts the log on every disk they could leave behind: 388,056 disks, nothing lost that was promised.
+- **Crash-safe, and tested that way.** One test kills the real server with `kill -9` at random moments, restarts it and checks every message that was confirmed: 450 kills, 240,324 confirmed messages, none lost. Another one simulates power failures and starts the log on every disk they could leave behind: 388,056 disks, nothing lost that was promised.
 - **Retries and a dead-letter topic.** A message that a consumer cannot handle is tried again after 1, 2, 4... seconds, and finally moved to `<topic>.dlq` with the reason attached. The rest of the queue is not blocked for ever, and nothing disappears.
-- **Fast where it matters.** One `epoll` thread for all connections, group commit so that producers share each `fsync`, `sendfile` so that messages go from the file to the network without being copied through the broker.
+- **Fast where it matters, and measured.** One `epoll` thread for all connections, group commit so that producers share each `fsync`, `sendfile` so that messages go from the file to the network without being copied through the broker. [docs/EVALUATION.md](docs/EVALUATION.md) compares each of these decisions with the simpler alternative.
 
-New to all this? [docs/LEARN.md](docs/LEARN.md) explains every idea from zero, with experiments to try.
+New to all this? [docs/LEARN.md](docs/LEARN.md) explains every idea from zero, with experiments to try. [docs/HLD-LLD.md](docs/HLD-LLD.md) shows the high-level and low-level design in pictures, with questions to check yourself.
 
 ## Try it
 
@@ -90,28 +90,33 @@ Every partition is a folder of segment files. A record is a length, a CRC32C che
 | [`src/network`](src/network) | epoll loop, worker threads, `sendfile`, long polling |
 | [`src/protocol`](src/protocol) | the binary protocol |
 | [`src/broker`](src/broker) | topics, consumer groups, retries, dead letters |
-| [`client`](client), [`cli`](cli), [`bench`](bench) | client library, command-line tool, benchmark |
+| [`client`](client), [`cli`](cli), [`bench`](bench) | client library, command-line tool, benchmark and experiments |
+| [`tests`](tests), [`fuzz`](fuzz) | tests and fuzzers |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design and the reasons for it, [docs/PROTOCOL.md](docs/PROTOCOL.md) describes every byte.
 
 ## Numbers
 
-Measured with `minikafka-bench`: 4 producers, 4 consumers and 4 partitions, messages of 100 bytes in batches of 500. Everything runs on one laptop (Intel i5-12500H on battery, Samsung NVMe SSD, Ubuntu 24.04 in WSL2). Each number is the median of three runs, with 5 million messages for `always` and 20 million for the others.
+Measured with `minikafka-bench`: 4 producers, 4 consumers and 4 partitions, messages of 100 bytes in batches of 500. Everything runs on one laptop (Intel i5-12500H, plugged in, Samsung NVMe SSD, Ubuntu 24.04 in WSL2). Each number is the median of three runs, with 5 million messages for `always` and 20 million for the others.
 
 | `--fsync` | Produce | Consume | Latency p50 | Latency p99 |
 |---|---|---|---|---|
-| `always` (default) | 315,000 msg/s, 32 MB/s | 11.7 million msg/s, 1.2 GB/s | 5.0 ms | 88 ms |
-| `interval` | 2.1 million msg/s, 213 MB/s | 12.2 million msg/s, 1.2 GB/s | 1.1 ms | 1.6 ms |
-| `never` | 2.4 million msg/s, 244 MB/s | 12.4 million msg/s, 1.2 GB/s | 1.0 ms | 1.5 ms |
+| `always` (default) | 583,000 msg/s, 58 MB/s | 13.0 million msg/s, 1.3 GB/s | 2.0 ms | 21 ms |
+| `interval` | 3.1 million msg/s, 309 MB/s | 12.3 million msg/s, 1.2 GB/s | 0.5 ms | 1.4 ms |
+| `never` | 2.3 million msg/s, 229 MB/s | 13.0 million msg/s, 1.3 GB/s | 0.4 ms | 1.0 ms |
 
 Latency is the time from the producer to the consumer, for single messages at 200 per second. Half of the messages were at least as fast as p50, and 99% at least as fast as p99. How to read this:
 
-- **Safety costs speed.** With `always`, a batch is confirmed only when the disk has it, which takes about 5 ms here. Larger batches help the most: with 5,000 messages per batch, a run reached 1.9 million msg/s.
-- **The slowest messages depend on the disk.** With `always`, p99 was anywhere between 14 and 126 ms from run to run.
-- **Without fsync, there are pauses.** When Linux falls behind with writing, it makes writers wait. In five of the six runs the slowest batch took about 0.5 to 1.4 seconds.
+- **Safety costs speed.** With `always`, a batch is confirmed only when the disk has it, which takes about 3 ms here. Larger batches help the most: with 5,000 messages per batch, a run reached 1.8 million msg/s.
+- **The slowest messages depend on the disk.** With `always`, most take about 2 ms, but one in a hundred takes 21 ms or longer.
+- **Without fsync, there are pauses.** When Linux falls behind with writing, it makes writers wait. In five of the six runs the slowest batch took 0.3 to 0.8 seconds. In one run with `never` it took 9.5 seconds, and that run reached only 0.8 million msg/s.
 - **Consuming is fast because the messages are still in memory**, and `sendfile` passes them on without a copy. Old messages come from the disk and are slower.
 
 To measure your own machine, start a broker and run `build/release/minikafka-bench`.
+
+[docs/EVALUATION.md](docs/EVALUATION.md) looks at single decisions. For example, 64 threads writing to one log with `always`:
+
+![Shared flushes bring about 12,000 appends per second instead of about 500](docs/results/group-commit.svg)
 
 ## What it promises, and what it does not
 
@@ -129,11 +134,11 @@ Left out on purpose: replication to other machines, automatic rebalancing of con
 
 ## Tests
 
-204 tests, all of them also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer:
+207 tests, all of them also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer:
 
 - every layer on its own, and everything together over real connections
 - the log cut off at every possible byte, and with every single byte damaged
-- random bytes sent to every decoder
+- random bytes sent to the decoders, and two fuzzers that search for inputs that break them or the recovery
 - the real server killed at random moments, also in the middle of retries
 - a disk that fails, fills up or loses power at the worst moment
 - clients that are slow, greedy, silent or gone
@@ -144,7 +149,7 @@ MK_CRASH_ROUNDS=500 build/release/tests/crash_test         # kill it more often
 MK_POWER_RUNS=60 build/release/tests/power_failure_test     # try more broken disks
 ```
 
-GitHub Actions runs them with GCC, Clang, AddressSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer, runs the demo, and builds and tries the Docker image. See [CONTRIBUTING.md](CONTRIBUTING.md).
+GitHub Actions runs them with GCC, Clang, AddressSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer, runs the demo and the fuzzers, and builds and tries the Docker image. The tests reach about 94% of the lines in `src` and `client`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
