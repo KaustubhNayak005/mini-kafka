@@ -68,6 +68,8 @@ target_link_libraries(minikafka PRIVATE mk_client)
 if(MK_BUILD_BENCH)
   add_executable(minikafka-bench bench/main.cpp)
   target_link_libraries(minikafka-bench PRIVATE mk_client)
+  add_executable(minikafka-experiments bench/experiments.cpp)
+  target_link_libraries(minikafka-experiments PRIVATE mk_broker mk_client)
 endif()
 
 if(MK_BUILD_TESTS)
