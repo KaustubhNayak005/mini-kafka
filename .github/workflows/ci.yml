@@ -61,6 +61,61 @@ jobs:
         if: matrix.demo
         run: bash scripts/demo.sh build
 
+  fuzz:
+    name: Fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ \
+            -DMK_BUILD_FUZZERS=ON -DMK_BUILD_TESTS=OFF -DMK_BUILD_BENCH=OFF \
+            -DMK_SANITIZE=address,undefined -DMK_WERROR=ON
+          cmake --build build --target protocol_fuzzer recovery_fuzzer
+
+      - name: Damaged requests and answers
+        run: build/protocol_fuzzer -max_total_time=60 -max_len=4096 -print_final_stats=1
+
+      - name: Damaged log files
+        run: TMPDIR=/dev/shm build/recovery_fuzzer -max_total_time=60 -max_len=4096 -print_final_stats=1
+
+      - name: Keep the input that failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: failing-input
+          path: crash-*
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install gcovr==8.9
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMK_BUILD_BENCH=OFF \
+            -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic"
+          cmake --build build
+          ctest --test-dir build --output-on-failure --no-tests=error --parallel 4 --timeout 300
+
+      - name: Report
+        run: |
+          gcovr --root . --filter src/ --filter client/ --exclude-throw-branches --print-summary --txt coverage.txt \
+            --markdown-summary "$GITHUB_STEP_SUMMARY" build
+          cat coverage.txt
+
   format:
     name: Formatting
     runs-on: ubuntu-24.04
