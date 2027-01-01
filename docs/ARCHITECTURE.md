@@ -1,6 +1,6 @@
 # Architecture
 
-mini-kafka is a message broker that runs on one machine. Programs send it messages, it writes them to files, and other programs read them later at their own pace. This document explains how it works, why it was built this way, and where its limits are. New to the topic? Start with [LEARN.md](LEARN.md). For pictures and a tour of the classes, see [HLD-LLD.md](HLD-LLD.md). For measurements, see [EVALUATION.md](EVALUATION.md).
+mini-kafka is a small message broker. Programs send it messages, it writes them to files, and other programs read them later at their own pace. A second server can keep a copy of everything. This document explains how it works, why it was built this way, and where its limits are. New to the topic? Start with [LEARN.md](LEARN.md). For pictures and a tour of the classes, see [HLD-LLD.md](HLD-LLD.md). For measurements, see [EVALUATION.md](EVALUATION.md).
 
 ## The parts
 
@@ -15,6 +15,7 @@ flowchart LR
         W --> G[Consumer groups]
         M[Background thread] -->|flush, delete old| T
     end
+    F[Follower<br/>another broker] -->|TCP, asks like a consumer| N
     T --> L[(Segment files)]
     G --> O[(Offsets file)]
 ```
@@ -25,10 +26,10 @@ flowchart LR
 | `src/storage` | one partition's log: records, segments, index, recovery, retention |
 | `src/protocol` | the messages on the wire ([PROTOCOL.md](PROTOCOL.md)) |
 | `src/network` | connections: epoll loop, worker threads, sending |
-| `src/broker` | topics, consumer groups, retries, request handling |
+| `src/broker` | topics, consumer groups, retries, request handling, followers |
 | `client`, `cli`, `bench` | client library, command-line tool, benchmark |
 
-Each layer knows only the ones below it. The network layer knows nothing about topics: it hands frames to a `Handler` and sends back what it returns. The storage layer knows nothing about networking.
+Each layer knows only the ones below it. The network layer knows nothing about topics: it hands frames to a `Handler` and sends back what it returns. The storage layer knows nothing about networking. One arrow goes the other way: a broker that follows another one uses the client library, because to its leader it is a client.
 
 ## Life of a produce
 
@@ -37,7 +38,8 @@ Each layer knows only the ones below it. The network layer knows nothing about t
 3. The partition's `Log` is locked. The records get the next offsets, are encoded with checksums, and are written to the end of the active segment with one `pwrite` call.
 4. With `--fsync always` the worker then waits until the data is on the disk (see [group commit](#group-commit)).
 5. The new records become readable, and waiting consumers are woken.
-6. The reply with the first offset goes back to the network thread, which sends it.
+6. With `--wait-for-followers` the request is now parked until enough [followers](#followers) have the records too. No thread waits for that.
+7. The reply with the first offset goes back to the network thread, which sends it.
 
 So an answer means "saved", not "received".
 
@@ -126,6 +128,8 @@ Through the broker, at most one request per worker thread can wait for the disk,
 
 Consumers only see records up to the *readable end*. With `always`, that is the last record on the disk, not the last one written. Otherwise a consumer could act on a message that then disappears in a power failure, and another message would later get the same offset.
 
+With `--wait-for-followers` the same thought goes one step further: a message could disappear together with the leader. So consumers then see only what enough followers have as well, up to the *confirmed end*.
+
 ### Retention
 
 By size (`--retention-bytes`) or by age (`--retention-ms`), whole segments are deleted, oldest first. The active segment is never deleted. A consumer that is reading a deleted file finishes undisturbed, because the open file stays valid until the last reader lets go. A consumer that falls behind retention continues with the oldest message left, and the client counts what it skipped.
@@ -160,6 +164,8 @@ sequenceDiagram
 A consumer that has read everything would otherwise have to ask again and again. Instead it says how long it is willing to wait. If there is nothing to read, the handler returns a condition ("is there anything after offset 57?") and the network thread parks the request.
 
 The dangerous moment is between "I looked and found nothing" and "I am now waiting". A message that arrives in between would wake nobody. So the network thread checks the condition once more **after** the request is parked. A message that came earlier is seen by that check, and one that comes later triggers a wake-up.
+
+A produce that waits for followers is parked in the same way, with one difference. A fetch is simply handled again when it wakes up. A produce must not be, or its messages would be saved twice. It brings its last step along instead: check the confirmed end, and answer.
 
 ## Topics and partitions
 
@@ -200,6 +206,17 @@ The order of the last two steps matters: the copy is flushed **before** the grou
 
 The copy keeps its key, value, timestamp and headers. More headers say where it came from, which group gave up, after how many attempts, and why. The dead-letter topic is an ordinary topic that can be read like any other. Messages in it are never dead-lettered again.
 
+## Followers
+
+A follower is a second broker, started with `--follow HOST:PORT`, that copies every topic of its leader with the same offsets. [REPLICATION.md](REPLICATION.md) explains all of it. The main decisions:
+
+- **Fixed roles, no automatic failover.** If the leader is lost, a person starts the follower without `--follow`. Choosing a new leader automatically needs agreement between servers (Raft is the usual answer) and is not here.
+- **The follower asks, the leader answers.** It uses the normal Fetch request. Asking for offset 43 means "I have saved everything before 43", so no extra confirmation is needed.
+- **The leader saves first.** So a follower can be behind, but never ahead or different. If it is anyway, the leader has lost something. The follower then stops and deletes nothing.
+- **`--wait-for-followers N`** (default 0) decides when a message counts: after the leader has saved it, or after N followers have as well. Until then the producer waits and consumers do not see it. If fewer than N followers are connected, producers are refused at once and nothing is saved.
+
+**Why no list of followers that are "in sync", as Kafka has it?** Kafka removes a slow follower from that list and goes on without it. That keeps producers going, but then "confirmed" means fewer copies than one might think, unless a second setting guards it. Here N always means N. The price is that producers stop when a needed follower is away.
+
 ## Delivery guarantee
 
 **At least once.** A confirmed message reaches every group, but possibly more than once:
@@ -211,7 +228,8 @@ Handlers should therefore cope with repeats, for example by remembering the IDs 
 
 ## Limits, honestly
 
-- **One machine.** If its disk dies, the messages are gone. Replication is Kafka's answer, and it is not here.
+- **No automatic failover.** A follower can keep a copy of everything, but a person has to put it in the leader's place, and has to make sure that the old leader stays off. Without a follower, a broken disk means that the messages are gone.
+- **Group positions are not copied.** After a takeover every group starts at the oldest message and gets a lot again.
 - **No security.** No passwords and no encryption. The broker listens on `127.0.0.1` unless told otherwise. Do not open it to a network you do not trust.
 - **Power failures are simulated, not real.** A test plays the disk and checks what the log does with everything a power failure could leave behind (see below). Whether `fdatasync` and a real disk do what they say is out of its reach. The simulation covers the messages, not the saved group positions. If those are lost, messages are delivered again.
 - **`sendfile()` can hold up the network thread.** Data that is not in memory has to come from the disk, and other connections wait meanwhile. Recent messages are nearly always in memory; a consumer reading very old data can cause short pauses.
@@ -227,3 +245,4 @@ Handlers should therefore cope with repeats, for example by remembering the IDs 
 - **Random input** against every decoder: bad bytes must give an error, never a crash.
 - **Sanitizers**: all tests also run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
 - **Crash tests** start the real server, send messages, stop it with `kill -9` at random moments, restart it and check that every confirmed message is still there.
+- **Two servers that are killed**: the same with a leader and a follower. Again and again the leader's folder is deleted and the follower takes over. No confirmed message may be missing, and none that a consumer has seen.

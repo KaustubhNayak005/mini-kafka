@@ -16,11 +16,13 @@ BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"  # blue is always what mini
 INK, SOFT, GRID = "#191919", "#5f5f5f", "#e6e6e6"
 
 
-def read(name, x, y, series=None, label=""):
-    """Returns {series: {x: [the value of each run]}}."""
+def read(name, x, y, series=None, label="", **only):
+    """Returns {series: {x: [the value of each run]}}, from the rows where the columns in `only` fit."""
     data = collections.defaultdict(lambda: collections.defaultdict(list))
     with open(RESULTS / f"{name}.csv", newline="") as file:
         for row in csv.DictReader(file):
+            if any(row[column] != wanted for column, wanted in only.items()):
+                continue
             data[row[series] if series else label][float(row[x])].append(float(row[y]))
     return data
 
@@ -157,6 +159,19 @@ def recovery():
               [(0, "0"), (0.25, "0.25"), (0.5, "0.5"), (0.75, "0.75"), (1, "1")])], 140)
 
 
+def followers():
+    def lines(fsync):
+        data = read("followers", "batch", "p50_ms", "setup", fsync=fsync)
+        return [("no follower", ORANGE, data["no follower"]), ("waiting for 1", BLUE, data["waiting for 1"]),
+                ("waiting for 2", AQUA, data["waiting for 2"])]
+
+    sizes = ticks(1, 10, 100, 1000)
+    save("followers", "With a flush before every answer, a request takes about twice as long when it waits for a follower. Without flushes the difference is about 0.3 milliseconds.", [
+        Panel("--fsync always: ms until a request is confirmed", lines("always"), "messages in one request", sizes, ticks(0, 2, 4, 6, 8, 10, 12)),
+        Panel("--fsync never: ms until a request is confirmed", lines("never"), "messages in one request", sizes,
+              [(0, "0"), (0.25, "0.25"), (0.5, "0.5"), (0.75, "0.75"), (1, "1"), (1.25, "1.25")])], 100)
+
+
 if __name__ == "__main__":
-    for chart in (group_commit, zero_copy, batches, sparse_index, recovery):
+    for chart in (group_commit, zero_copy, batches, sparse_index, recovery, followers):
         chart()

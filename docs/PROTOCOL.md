@@ -122,7 +122,7 @@ Response, a list of:
 | partition | `u32` | |
 | error | `u16` | for this partition only, usually 7 (offset out of range) |
 | start offset | `u64` | oldest message still stored |
-| end offset | `u64` | one past the newest readable message. With `--wait-for-followers`, messages that are not confirmed yet are not readable |
+| end offset | `u64` | one past the newest readable message. With `--wait-for-followers`, messages that are not confirmed yet are not readable. Together with error 7 it is the end of everything that is saved, so that a consumer whose messages are not confirmed again yet after a restart of the broker is not told to go back |
 | records | `bytes` | [records](#record), back to back |
 
 **The last record may be cut off**, because the broker stops at the size limit rather than looking for a record boundary. Ignore an incomplete record at the end and ask for it again. The first record is always complete, even if it alone is larger than max bytes, so a reader always gets ahead.

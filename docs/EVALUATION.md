@@ -9,12 +9,13 @@ Every design decision makes the code more complicated. This document asks whethe
 | 3 | What do batches bring? | With `--fsync always`, 1,000 messages per request are about 970 times as fast as one. |
 | 4 | How many index entries are enough? | One per 4 KB. More do not help, fewer make searching slower. |
 | 5 | Do segments keep restarts short? | Yes: 0.06 instead of 0.82 seconds for 1 GB. |
-| 6 | Is a confirmed message ever lost? | Not in 450 kills and 388,056 simulated power failures. |
+| 6 | What does it cost to wait for a follower? | About half the speed with `--fsync always`: two flushes, one after the other. The first version lost up to three quarters, and this experiment led to the reason. |
+| 7 | Is a confirmed message ever lost? | Not in 450 kills of one broker, 1,620 kills of a leader and its follower, and 509,994 simulated power failures. |
 
 ## How it was measured
 
 - **Machine:** one laptop, plugged in. Intel i5-12500H (16 logical CPUs), Samsung NVMe SSD, Ubuntu 24.04 in WSL2 on Windows 11, GCC 13.3, release build.
-- **Program:** [bench/experiments.cpp](../bench/experiments.cpp). Experiments 1, 4 and 5 use the storage code directly. Experiments 2 and 3 start a real broker in a process of its own and talk to it over TCP.
+- **Program:** [bench/experiments.cpp](../bench/experiments.cpp). Experiments 1, 4 and 5 use the storage code directly. Experiments 2, 3 and 6 start real brokers in processes of their own and talk to them over TCP.
 - **Repeats:** three runs of one second for each point (half a second in experiment 4, one start per run in experiment 5). The text and the lines in the charts use the **median**. The pale bands go from the slowest to the fastest run.
 - **Data:** messages of 100 bytes, in experiment 2 of 1,000 bytes. All results are in [docs/results](results) as CSV files. [scripts/charts.py](../scripts/charts.py) draws the charts from them.
 
@@ -97,28 +98,63 @@ Up to one entry per 4 KB, a search takes about 1.2 µs. Beyond that, walking fro
 
 With one file, the time grows with the log, because everything has to be checked: 0.82 s for 1 GB. With segments, only the last one is checked: 0.05 to 0.06 s for every size. This is the time for one partition. The broker opens its partitions one after the other.
 
-## 6. Does anything get lost?
+## 6. Waiting for a follower
 
-Two tests try to lose messages. Both were run for longer than usual with this version.
+**Compared:** a broker alone, a leader with a follower that nobody waits for, and leaders that wait for one or two followers. Four producers write to four partitions. Each of them sends one request and waits for the answer before it sends the next one. All brokers are processes on the same laptop and use the same disk.
+
+![Time until a request is confirmed, with no follower, one and two](results/followers.svg)
+
+| Messages per second | `always`, 1 per request | `always`, 1,000 per request | `never`, 1 per request | `never`, 1,000 per request |
+|---|---|---|---|---|
+| No follower | 1,002 | 890,000 | 29,800 | 4.5 million |
+| One follower, not waiting for it | 859 | 786,000 | 16,700 | 3.5 million |
+| Waiting for 1 | 527 | 445,000 | 10,700 | 2.4 million |
+| Waiting for 2 | 436 | 474,000 | 6,700 | 1.6 million |
+
+- **With `--fsync always`, waiting for one follower costs about half the speed.** The reason is simple: the leader flushes first, and only then may the follower copy, so each request waits for two flushes, one after the other. A single request takes 6.9 instead of 3.7 ms.
+- **A second follower adds much less than the first,** because both followers flush at the same time. (With 1,000 messages per request it even looks faster. That is chance: the runs overlap.)
+- **Without waiting for the disk, waiting for the follower is the larger part:** 0.36 instead of 0.11 ms for a single message. Two more trips between the processes take longer than the write itself, and all brokers share one processor. Even a follower that nobody waits for costs speed here. With a machine of its own it would not take the processor away from the leader.
+- **Waiting for a follower instead of the disk?** One follower with `never` is about 10 times as fast as no follower with `always` (10,700 and 1,002 messages per second). But the promise is a different one: it survives the loss of one server, not a power failure that hits both.
+
+**What went wrong first.** In the first version of the follower, one thread copied a whole topic. The same test then brought only 380 messages per second instead of 527, and with 1,000 messages per request 221,000 instead of 445,000. I had expected two flushes to cost half the speed, not up to three quarters. So every flush on both servers was timed, with one producer and one partition: 2.4 ms on the leader, then 2.4 ms on the follower, and about 0.4 ms in between. That was the expected half. The rest came from having four partitions. The leader flushes them at the same time, but the follower's only thread flushed them one after the other. Now up to four threads share a topic.
+
+**The price:** with `never` and single messages the new version is slower, 10,700 instead of 12,800 per second. Four threads send four small requests where one thread sent one.
+
+The two versions were measured in turns, so that a slow moment of the disk would hit both. The numbers of the first one are in [followers-first-version.csv](results/followers-first-version.csv).
+
+## 7. Does anything get lost?
+
+Three tests try to lose messages. They were run for longer than usual with this version.
 
 **The broker is killed** with `kill -9` at a random moment while producers are sending. Then it is started again, and every confirmed message must be there, unchanged and in order.
 
 | `--fsync` | Kills | Confirmed messages | Lost |
 |---|---|---|---|
-| `always` | 150 | 23,126 | 0 |
-| `interval` | 150 | 119,598 | 0 |
-| `never` | 150 | 97,600 | 0 |
+| `always` | 150 | 19,393 | 0 |
+| `interval` | 150 | 62,929 | 0 |
+| `never` | 150 | 60,261 | 0 |
 
 This cannot show what a power failure does, because Linux survives the kill and still saves everything.
 
 **The power fails.** For this, a test plays the disk. It records every change that the log makes to its files and "pulls the plug" after each one. Everything that was flushed is on the disk then. Of the rest, nothing, everything or a random part has arrived. The log is started on each of these disks. With `always`, every message that was readable before must still be there. With `never`, the newest may be missing, but never one in the middle.
 
-**Result:** 388,056 disks in six scenarios, some of them with a kill or with deleted segments before. The log started on all of them and kept what it had promised.
+**Result:** 509,994 disks in nine scenarios, some of them with a kill or with deleted segments before, and some on a follower that saves copies or starts over. The log started on all of them and kept what it had promised.
 
 **The limits:** the simulation assumes that flushed data stays. What was not flushed arrives in blocks of 64 bytes (smaller than on a real disk, because the test files are small too), in any order. It covers the log of one partition, not the whole broker.
 
+**A leader and a follower are killed,** with `--wait-for-followers 1`. One or both get a `kill -9` at a random moment and are started again. In about one round of four, the leader's folder is deleted for good, the follower takes over, and an empty new follower copies everything. In the end, every confirmed message and every message that a consumer has seen must be at its offset.
+
+| `--fsync` | Kills | Leader's disk lost | Confirmed messages | Messages seen by the consumer | Lost |
+|---|---|---|---|---|---|
+| `always` | 540 | 95 | 14,555 | 18,847 | 0 |
+| `interval` | 540 | 95 | 37,833 | 40,555 | 0 |
+| `never` | 540 | 95 | 40,076 | 42,736 | 0 |
+
+(Three runs with different random numbers. A consumer can see messages whose producer never got an answer. So there are more of those.)
+
 ```bash
 MK_CRASH_ROUNDS=150 build/release/tests/crash_test
+MK_CRASH_ROUNDS=120 build/release/tests/replication_crash_test
 MK_POWER_RUNS=60 build/release/tests/power_failure_test
 ```
 
@@ -127,9 +163,10 @@ MK_POWER_RUNS=60 build/release/tests/power_failure_test
 - **One machine, one disk.** Other disks have other flush times, and experiment 1 depends on them directly.
 - **WSL2 is a virtual machine.** The disk is a file on a Windows disk. On real hardware, the numbers would be different.
 - **Three short runs** show large differences reliably, such as 15 times. They are not enough for differences of 10 or 20%.
-- **Clients and broker share the CPU** in experiments 2 and 3, so the broker alone could be faster.
-- **No comparison with Kafka.** It does much more, such as replication, and was not measured here.
-- **No real power failure.** Experiment 6 simulates it.
+- **Clients and broker share the CPU** in experiments 2, 3 and 6, so the broker alone could be faster.
+- **No network between the servers.** In experiment 6 the leader and its followers share one laptop, one disk and one processor. With separate machines, each message would also have to travel, but the servers would not take time from each other.
+- **No comparison with Kafka.** It does much more, such as choosing a new leader by itself, and was not measured here.
+- **No real power failure.** Experiment 7 simulates it.
 
 ## Where the ideas come from
 
@@ -140,5 +177,5 @@ None of the basic ideas is new. The work here was to build them, to find out whe
 | Kreps, Narkhede, Rao: [Kafka: a Distributed Messaging System for Log Processing](https://people.csail.mit.edu/matei/courses/2015/6.S897/readings/kafka.pdf), NetDB 2011 | partitions as segment files, offsets, a checksum per message, `sendfile`; messages become visible only after a flush | The same. One difference: in the paper, an offset is a position in bytes. Here messages are counted, so a sparse index has to translate. |
 | DeWitt et al.: [Implementation Techniques for Main Memory Database Systems](https://www2.eecs.berkeley.edu/Pubs/TechRpts/1984/246.html), SIGMOD 1984 | one disk write commits a whole group of transactions; the authors already call the idea folklore | Experiment 1 |
 | Rosenblum, Ousterhout: [The Design and Implementation of a Log-Structured File System](https://doi.org/10.1145/146941.146943), ACM TOCS 1992 | a whole file system as a log, divided into segments | The same basic idea, for one kind of data |
-| Pillai et al.: [All File Systems Are Not Created Equal](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai), OSDI 2014 | file systems may save changes in a different order than programs expect; 60 weaknesses in 11 widely used programs | The simulated disks of experiment 6 look for such mistakes |
+| Pillai et al.: [All File Systems Are Not Created Equal](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai), OSDI 2014 | file systems may save changes in a different order than programs expect; 60 weaknesses in 11 widely used programs | The simulated disks of experiment 7 look for such mistakes |
 | Rebello et al.: [Can Applications Recover from fsync Failures?](https://www.usenix.org/conference/atc20/presentation/rebello), USENIX ATC 2020 | after a failed `fsync`, ext4, XFS and Btrfs treat the unsaved data as saved, so trying again does not help | After a failed flush, the partition refuses writes until the restart, and recovery checks what is really there |

@@ -1,22 +1,25 @@
-# Replication: the design
+# Replication: a copy on a second server
 
-> **Status: a plan.** Nothing in this file is built yet. Every "will" turns into "does" only when there is a test for it.
-
-## The problem
-
-Today there is one broker with one disk. If that disk dies, every message on it is gone. `fsync` does not help: it only makes sure the message reached that one disk.
+One broker has one disk. If that disk dies, every message on it is gone. `fsync` does not help: it only makes sure the message reached that one disk.
 
 The answer is to keep the same log on two or more servers:
 
-- The **leader** is the server that clients talk to. It works as it does today.
+- The **leader** is the server that clients talk to.
 - A **follower** copies the leader's logs, message by message, with the same offsets. It is a backup, not a second place to read from.
-
-Who is who is **fixed on the command line**. If the leader dies, no follower takes over by itself; a person has to do that (see [Taking over](#taking-over-by-hand)). Choosing a new leader automatically is called leader election. It is the hardest part of replication and is not in this version.
 
 ```bash
 minikafka-server --data-dir a --port 9092 --wait-for-followers 1     # the leader
 minikafka-server --data-dir b --port 9093 --follow 127.0.0.1:9092    # a follower
 ```
+
+> **There is no automatic failover.** Who is who is fixed on the command line. If the leader dies, no follower takes over by itself; a person has to do that (see [Taking over](#taking-over-by-hand)). Choosing a new leader automatically is called leader election. It is the hardest part of replication, and it is not here.
+
+| To see this in the code | Look at |
+|---|---|
+| a follower's loop: fetch, save, fetch | `copy_topic` and `take` in [src/broker/follower.cpp](../src/broker/follower.cpp) |
+| the confirmed end | `ConfirmedEnd` in [src/broker/follower_progress.cpp](../src/broker/follower_progress.cpp) |
+| the producer waits, the consumer stops at the confirmed end | `produce` and `fetch` in [src/broker/broker.cpp](../src/broker/broker.cpp) |
+| saving copied records, starting over | `Log::append_copy` and `Log::restart_at` in [src/storage/log.cpp](../src/storage/log.cpp) |
 
 ## One rule that everything else follows from
 
@@ -54,7 +57,7 @@ For each partition, the leader keeps one number: **everything before it is confi
 
 | N | Confirmed end | Because |
 |---|---|---|
-| 0 (default) | 120 | the leader alone is enough, as today |
+| 0 (default) | 120 | the leader alone is enough |
 | 1 | 118 | one follower has everything before 118 |
 | 2 | 110 | two followers have everything before 110 |
 | 3 | 95 | all three have everything before 95 |
@@ -67,15 +70,15 @@ For each partition, the leader keeps one number: **everything before it is confi
 
 1. **Fewer than N followers are connected:** refused at once with error 15. Nothing was saved, so trying again is harmless.
 2. Otherwise the leader saves the messages and waits until the confirmed end has passed them. Then it answers as usual.
-3. **It takes longer than 10 seconds** (`--follower-timeout-ms`): error 16. The messages are in the leader's log and may still be confirmed later. Sending them again can create duplicates, as with a lost answer today.
+3. **It takes longer than 10 seconds** (`--follower-timeout-ms`): error 16. The messages are in the leader's log and may still be confirmed later. Sending them again can create duplicates, as after a lost answer.
 
 **The waiting must not use up a worker thread.** There are only 4 to 16 by default. If all of them sat waiting for a follower, none would be left to handle the follower's next `Fetch`, which is the very thing they wait for. Everything would stand still until the time is up. So the request is parked in the network thread, like a `Fetch` that finds nothing to read.
 
-One catch: today a parked request is simply *handled again* when it wakes up. For a `Fetch` that is fine. A `Produce` would be saved twice. So a parked request gets a second option: "when you wake up, only do this last step".
+One catch: a parked `Fetch` is simply *handled again* when it wakes up. A `Produce` would be saved twice that way. So a request can be parked with a last step of its own, and when it wakes up, only that step is done (`finish` in [src/network/server.h](../src/network/server.h)).
 
-## Protocol changes
+## What the protocol needs for this
 
-`Fetch` gets an optional part at the end. Consumers leave it out, so existing clients keep working.
+`Fetch` has an optional part at the end. Consumers leave it out. ([PROTOCOL.md](PROTOCOL.md#followers) has every byte.)
 
 | Field | Type | |
 |---|---|---|
@@ -84,9 +87,11 @@ One catch: today a parked request is simply *handled again* when it wakes up. Fo
 
 - **Why a fixed number and not the connection?** After a reconnect, the old connection can linger for a while. One follower would then count as two.
 - **Why the checksum?** The leader compares it with its own record at that offset. Only if they match does the follower's position count. This notices a log that is *different*, not just shorter.
-- **What if there is nothing to compare?** If the follower asks for exactly the leader's oldest message, the leader no longer has the record before it. This is normal for a new follower (both start at 0) and for one that starts over after retention. The position then counts without a comparison. That cannot confirm anything by mistake: the confirmed end is never before the leader's oldest message, so a position right there does not move it. From the next message on, there is something to compare again.
+- **What if there is nothing to compare?** Then the position counts without a comparison. This happens in two cases. If the follower's own retention has emptied its log, it has no record to send a checksum of. And if it asks for exactly the leader's oldest message, the leader no longer has the record before it. That is normal for a new follower (both start at 0) and for one that starts over after retention. This second case cannot confirm anything by mistake: the confirmed end is never before the leader's oldest message, so a position right there does not move it. From the next message on, there is something to compare again.
 
-New errors:
+`ListTopics` can carry the follower's number too. A follower counts as connected as soon as it asks for the topics, even when there are none yet.
+
+The errors that belong to this:
 
 | Code | Name | Meaning |
 |---|---|---|
@@ -99,7 +104,7 @@ A follower answers `Ping`, `ListTopics`, `DescribeTopic` and `ListOffsets`, so t
 
 ## Inside a follower
 
-One thread asks the leader for its topics every half second and creates missing ones with the same settings. Each topic then gets a thread with its own connection that repeats three steps: fetch, save, fetch. It uses the normal client library: to the leader, a follower is just another client.
+One thread asks the leader for its topics every half second and creates missing ones with the same settings. If a topic is here already but has other settings, it is not copied, and the follower says so. Each topic gets up to four threads that share its partitions, like the consumers of a group. Each has its own connection and repeats: fetch, save, fetch. It uses the normal client library: to the leader, a follower is just another client.
 
 The records are saved byte for byte as they arrive, after checking each checksum and that the offsets continue without a gap.
 
@@ -111,19 +116,19 @@ The records are saved byte for byte as they arrive, after checking each checksum
 | **Follower is away** | With N = 0, nothing changes for clients. Otherwise producers get error 15 as soon as fewer than N are connected. |
 | **Follower disappears without closing its connection** | The leader notices after about a minute (TCP keep-alive). Until then producers get error 16. |
 | **Follower is behind retention**: the leader has already deleted what it needs next | It deletes its own old records for that partition and continues at the leader's oldest message. A log cannot have a gap. It only gives up records that the leader has deleted too. |
-| **Follower's log is longer than the leader's, or different** | It stops copying that partition, keeps every byte, and prints what is wrong. A person decides. See below. |
-| **Leader restarts** | It does not remember how far the followers were, so the confirmed end starts again at its oldest message. Consumers wait, without an error, until N followers have reported. Committed group positions are not touched. |
+| **Follower's log is longer than the leader's, or different** | It stops copying that partition until it is restarted, keeps every byte, and prints what is wrong. The other partitions go on. A person decides, see [below](#longer-or-different-why-the-copy-is-not-simply-cut). Producers that need this follower get error 16. |
+| **Leader restarts** | It does not remember how far the followers were, so the confirmed end starts again at its oldest message. Consumers wait, without an error, until N followers have reported, and `ListOffsets` shows the lower end until then. Followers look for the leader twice a second, so this is short. Committed group positions are not touched. |
 | **Leader is gone for good** | See [Taking over](#taking-over-by-hand). |
 
 While N is above 0, retention on the leader only deletes confirmed messages.
 
 ### Dead letters do not wait
 
-When a message has failed too often, the leader copies it to the dead-letter topic, flushes, and moves the group on. It will do so without waiting for a follower, even if none is connected. Readers of the dead-letter topic see the copy once it is confirmed, like any other message.
+When a message has failed too often, the leader copies it to the dead-letter topic, flushes, and moves the group on. It does so without waiting for a follower, even if none is connected. Readers of the dead-letter topic see the copy once it is confirmed, like any other message.
 
 What if the leader's disk dies before a follower has the copy? Group positions are not copied, so after a takeover the group starts at the oldest message, gets the bad message again, and it ends up in the dead-letter topic once more. This works as long as the new leader still has the original. If a follower was cut off for so long that its own retention deleted the original meanwhile, the message is gone.
 
-### Why a longer log is not simply cut
+### Longer or different: why the copy is not simply cut
 
 Cutting it to match the leader sounds natural, and Kafka does it. But ask how it can happen here. By the rule above, it cannot, unless the **leader lost something**: its disk was replaced, an old backup was restored, or the power failed with `--fsync interval` or `never`. Then the follower may hold the only copy of confirmed messages. Deleting them automatically would destroy exactly what the backup is for. (Or the follower was pointed at the wrong leader. Then deleting is wrong as well.)
 
@@ -138,14 +143,14 @@ The person then has two choices: make the follower the leader, or empty its data
 
 **Group positions are not copied.** On the new leader every group starts at the oldest message. Nothing is skipped, but a lot is delivered again.
 
-## What it will promise
+## What it promises
 
 | Setting | A message is confirmed when | What it survives |
 |---|---|---|
-| N = 0 | the leader has saved it | the same as today. A follower has most messages, but the last ones can be missing |
+| N = 0 | the leader has saved it | a killed leader, and with `--fsync always` a power failure too. A follower has most messages, but the last ones can be missing |
 | N = 1 or more | N followers have saved it as well | also the complete loss of the leader's disk, if you take over with a follower that has it |
 
-It costs time: each message now waits for a second flush and two trips over the network, one after the other. The experiment will show how much.
+**The price:** with `--fsync always`, waiting for one follower takes about twice as long, 6.9 instead of 3.7 ms for a request with one message. Each request waits for two flushes, one after the other. This was measured with all servers on one laptop; a real network adds its own time. [EVALUATION.md](EVALUATION.md#6-waiting-for-a-follower) has the details.
 
 ## Left out
 
@@ -155,32 +160,21 @@ It costs time: each message now waits for a second flush and two trips over the 
 - leaving out a slow follower automatically (Kafka's in-sync replicas): here N stays fixed, and while one of the needed followers catches up, producers wait for it
 - remembering the confirmed end across restarts of the leader
 
+Three things to be careful with:
+
+- **Do not copy a follower's data folder to make a second follower.** The copy contains the file `follower.id`, so the leader would count both as one. Start with an empty folder instead.
+- **Check the address after `--follow`.** If a follower is pointed at a wrong leader whose *oldest* message is newer than everything the follower has, this looks exactly like "behind retention", and it deletes its own messages for that partition. Otherwise it stops as described above, unless the leader's oldest message happens to be exactly the one it needs next.
+- **The connection is not encrypted and has no password,** as for every client. Use it only in a network you trust.
+
 **How sure is the checksum comparison?** It looks at the last record only, and two different records share a checksum about once in 4 billion. If the leader has just deleted that record, a difference in the follower's older records goes unnoticed. Kafka and Raft number each leader's time in office (epoch, term) and compare those, which is exact. They need that because their leaders change. Here the leader is fixed, and the rule above already keeps the logs equal; the checksum is a second lock on the door.
 
-## How it will be tested
+## How it is tested
 
-- **Crash test:** the real servers run with N = 1 while producers write and a consumer reads. Leader and follower are killed at random moments and restarted. At the end the leader's folder is taken away and the follower takes over. Every confirmed message, and every message the consumer has seen, must be there at the same offset.
-- **Each row of the table above** gets its own test, including a kill in the middle of "delete the old records and continue".
-- **A dead letter that no follower has copied:** take over, and check that the group gets the original message again.
-- **The confirmed end** is a small class without files or network, tested with plain numbers.
-- All of it in release, with ASan+UBSan and with TSan.
+- **A crash test with two real servers** ([tests/replication_crash_test.cpp](../tests/replication_crash_test.cpp)). They run with N = 1 while producers write and a consumer reads. Leader and follower are killed with `kill -9` at random moments and restarted. Again and again the leader's folder is deleted for good, the follower takes over, and an empty new follower copies everything. Often the follower is frozen just before that, so that the leader takes messages to the grave that nobody else has. Every confirmed message, and every message the consumer has seen, must be at its offset in the end.
 
-**The experiment:** producers with `--fsync always`, first without a follower, then with one that is not waited for, then with N = 1 and N = 2. Messages per second and time per message, for single messages and for batches. All servers will share one laptop and one disk, so the numbers will show the cost of waiting, not the speed of a real network.
+  Result of three longer runs: 1,620 kills, and 285 times the leader's folder was deleted. None of the 92,464 confirmed messages and none of the 102,138 messages that a consumer had seen was lost.
 
-## The steps
-
-Each step ends with green tests and something you can explain.
-
-| | Step | The part worth writing yourself |
-|---|---|---|
-| 1 | The log can save copied records with their given offsets | the checks before saving |
-| 2 | The protocol: who is asking, the checksum, the new errors | |
-| 3 | `--follow`: a follower copies everything, nobody waits for it yet | the loop: fetch, save, fetch |
-| 4 | The confirmed end, and consumers stop there | the N-th largest position |
-| 5 | `--wait-for-followers`: the producer's answer waits | |
-| 6 | Behind retention, longer, different | the decision: continue, start over or stop |
-| 7 | The crash test with two servers | |
-| 8 | The experiment | your prediction before we measure |
-| 9 | The other documents: README, ARCHITECTURE, PROTOCOL, HLD-LLD, LEARN | explaining each picture aloud |
-
-One word needs care in step 9: HLD-LLD.md calls the thread that flushes for the others "leader" and those who wait "followers". That has nothing to do with this, so those threads will get other names.
+- **The rows of the table above** have tests in [tests/replication_test.cpp](../tests/replication_test.cpp), except for the computer that disappears without a word. For the exact order of events, the test plays the follower itself and decides what it reports when. Starting over after retention is also tested with kills in the middle, and with simulated power failures after every single change to a file.
+- **The confirmed end** is a small class without files or network, tested with plain numbers and against a simpler version.
+- **Can these tests fail?** The code was broken on purpose in 27 places, for example "a consumer sees everything", "sending counts as saved" or "a longer log is simply cut". At least one test noticed each of them. That took two improvements: one test did not check that a waiting producer is woken *at once*, and the crash test missed two mistakes until it also froze the follower.
+- All of it also runs with ASan + UBSan and with TSan.
