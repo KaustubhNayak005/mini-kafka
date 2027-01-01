@@ -52,21 +52,24 @@ target_link_libraries(mk_protocol PUBLIC mk_storage)
 add_library(mk_network STATIC src/network/server.cpp src/network/worker_pool.cpp)
 target_link_libraries(mk_network PUBLIC mk_storage)
 
-add_library(mk_broker STATIC
-  src/broker/broker.cpp
-  src/broker/group_coordinator.cpp
-  src/broker/offset_store.cpp
-  src/broker/topic_manager.cpp)
-target_link_libraries(mk_broker PUBLIC mk_protocol mk_network)
-
-add_executable(minikafka-server src/server/main.cpp)
-target_link_libraries(minikafka-server PRIVATE mk_broker)
-
 add_library(mk_client STATIC
   client/client.cpp
   client/consumer.cpp
   client/producer.cpp)
 target_link_libraries(mk_client PUBLIC mk_protocol)
+
+add_library(mk_broker STATIC
+  src/broker/broker.cpp
+  src/broker/follower.cpp
+  src/broker/follower_progress.cpp
+  src/broker/group_coordinator.cpp
+  src/broker/offset_store.cpp
+  src/broker/topic_manager.cpp)
+# To its leader, a follower is a client like any other.
+target_link_libraries(mk_broker PUBLIC mk_protocol mk_network PRIVATE mk_client)
+
+add_executable(minikafka-server src/server/main.cpp)
+target_link_libraries(minikafka-server PRIVATE mk_broker)
 
 add_executable(minikafka cli/main.cpp)
 target_link_libraries(minikafka PRIVATE mk_client)

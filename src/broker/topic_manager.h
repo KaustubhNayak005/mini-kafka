@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "broker/follower_progress.h"
 #include "protocol/messages.h"
 #include "storage/log.h"
 
@@ -30,9 +31,14 @@ struct Topic {
     std::string name;
     protocol::TopicConfig config;
     std::vector<std::unique_ptr<Log>> partitions;
+    std::vector<std::unique_ptr<ConfirmedEnd>> confirmed;  // empty if nobody waits for followers
 
     // Throws kInvalidArgument if there is no such partition.
     Log& partition(uint32_t number) const;
+
+    // One past the last message that consumers may see: all that are saved, or
+    // only those that enough followers have saved as well.
+    uint64_t readable_end(uint32_t number) const;
 };
 
 // All topics, each in its own folder:
@@ -45,8 +51,9 @@ struct Topic {
 // valid for as long as somebody holds the pointer.
 class TopicManager {
 public:
-    // Opens every topic in `dir` and recovers its partitions.
-    TopicManager(std::filesystem::path dir, LogOptions options);
+    // Opens every topic in `dir` and recovers its partitions. Consumers only
+    // see what `wait_for_followers` followers have saved.
+    TopicManager(std::filesystem::path dir, LogOptions options, uint32_t wait_for_followers = 0);
 
     // Throws kTopicExists or kInvalidArgument.
     std::shared_ptr<const Topic> create(const std::string& name, const protocol::TopicConfig& config);
@@ -66,6 +73,7 @@ private:
 
     const std::filesystem::path dir_;
     const LogOptions options_;
+    const uint32_t wait_for_followers_;
     std::mutex create_mutex_;  // one creation at a time; taken before topics_mutex_
     mutable std::shared_mutex topics_mutex_;
     std::map<std::string, std::shared_ptr<const Topic>> topics_;

@@ -28,9 +28,11 @@ mk_test(server_test mk_network)
 mk_test(topic_manager_test mk_broker)
 mk_test(offset_store_test mk_broker)
 mk_test(group_coordinator_test mk_broker)
+mk_test(follower_progress_test mk_broker)
 mk_test(broker_test mk_broker)
 mk_test(client_test mk_broker mk_client)
 mk_test(end_to_end_test mk_broker mk_client)
+mk_test(replication_test mk_broker mk_client)
 
 # Starts the real server program and kills it.
 mk_test(crash_test mk_client)

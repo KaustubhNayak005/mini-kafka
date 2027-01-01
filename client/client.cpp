@@ -20,6 +20,8 @@ namespace {
 // More than any broker sends. Anything larger is not our protocol.
 constexpr uint32_t kMaxAnswerBytes = 256 * 1024 * 1024;
 
+constexpr int kCancelCheckMs = 100;
+
 std::string reason(int code) {
     return std::generic_category().message(code);
 }
@@ -75,9 +77,11 @@ void Connection::connect() {
 
 void Connection::wait_until_ready(short events, Clock::time_point deadline) {
     while (true) {
+        if (options_.cancelled != nullptr && *options_.cancelled) throw ConnectionError("cancelled");
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        const int longest = options_.cancelled != nullptr ? kCancelCheckMs : INT_MAX;
         pollfd p{fd_.get(), events, 0};
-        const int ready = ::poll(&p, 1, static_cast<int>(std::clamp<long long>(left, 0, INT_MAX)));
+        const int ready = ::poll(&p, 1, static_cast<int>(std::clamp<long long>(left, 0, longest)));
         if (ready > 0) return;  // also for errors: the next call on the socket reports them
         if (ready < 0 && errno != EINTR) throw ConnectionError("poll: " + reason(errno));
         if (ready == 0 && left <= 0) throw ConnectionError("no answer in time");
@@ -172,8 +176,8 @@ void Client::create_topic(const std::string& name, const protocol::TopicConfig& 
     impl_->connection.call(request);
 }
 
-std::vector<protocol::TopicInfo> Client::list_topics() {
-    return impl_->connection.call(protocol::ListTopicsRequest{}).topics;
+std::vector<protocol::TopicInfo> Client::list_topics(uint64_t follower) {
+    return impl_->connection.call(protocol::ListTopicsRequest{follower}).topics;
 }
 
 protocol::TopicInfo Client::describe_topic(const std::string& name) {

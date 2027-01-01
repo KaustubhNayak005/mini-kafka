@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 #include "network/server.h"
@@ -12,12 +14,27 @@
 
 namespace mk {
 
+struct LeaderAddress {
+    std::string host;
+    uint16_t port = 0;
+};
+
 struct BrokerOptions {
     std::filesystem::path data_dir;
     LogOptions log;
     uint32_t max_message_bytes = 1024 * 1024;              // key + value + headers
     std::chrono::milliseconds fsync_interval{200};         // used with FsyncMode::kInterval
     std::chrono::milliseconds retention_interval{30'000};  // how often to look for old segments
+
+    // Makes this broker a follower: it copies everything from its leader, and
+    // refuses clients that want to read or write.
+    std::optional<LeaderAddress> follow;
+
+    // For a leader: a message counts only once so many followers have saved it
+    // too. Until then its producer waits, at most for `follower_timeout`, and
+    // consumers do not see it.
+    uint32_t wait_for_followers = 0;
+    std::chrono::milliseconds follower_timeout{10'000};
 };
 
 // Everything between the network and the files: decodes requests, runs them

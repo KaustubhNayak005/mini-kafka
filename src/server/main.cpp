@@ -43,6 +43,10 @@ constexpr const char* kUsage = R"(usage: minikafka-server --data-dir DIR [option
   --retention-check-ms N    how often to look for old files (default 30000)
   --max-message-bytes N     largest key + value + headers (default 1048576)
 
+  --follow HOST:PORT        only keep a copy of everything that broker has
+  --wait-for-followers N    a message counts as saved once N followers have it too (default 0)
+  --follower-timeout-ms N   how long a producer waits for them (default 10000)
+
   --help, --version
 )";
 
@@ -58,6 +62,15 @@ int64_t parse_number(const std::string& flag, std::string_view text, int64_t low
                          ", not '" + std::string(text) + "'");
     }
     return value;
+}
+
+// "host:port", or "[::1]:port" for an IPv6 address.
+mk::LeaderAddress parse_address(const std::string& flag, const std::string& text) {
+    const size_t colon = text.rfind(':');
+    if (colon == std::string::npos || colon == 0) throw UsageError(flag + " needs HOST:PORT, not '" + text + "'");
+    std::string host = text.substr(0, colon);
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    return {host, static_cast<uint16_t>(parse_number(flag, std::string_view(text).substr(colon + 1), 1, 65535))};
 }
 
 struct Settings {
@@ -97,6 +110,11 @@ std::optional<Settings> parse(int argc, char** argv) {
          number(1, kDay, [&](int64_t v) { s.broker.retention_interval = std::chrono::milliseconds(v); })},
         {"--max-message-bytes",
          number(1, 32 * 1024 * 1024, [&](int64_t v) { s.broker.max_message_bytes = static_cast<uint32_t>(v); })},
+        {"--follow", [&](auto& flag, auto& v) { s.broker.follow = parse_address(flag, v); }},
+        {"--wait-for-followers",
+         number(0, 100, [&](int64_t v) { s.broker.wait_for_followers = static_cast<uint32_t>(v); })},
+        {"--follower-timeout-ms",
+         number(1, kDay, [&](int64_t v) { s.broker.follower_timeout = std::chrono::milliseconds(v); })},
     };
 
     for (int i = 1; i < argc; ++i) {
@@ -123,6 +141,9 @@ std::optional<Settings> parse(int argc, char** argv) {
         it->second(flag, *value);
     }
     if (s.broker.data_dir.empty()) throw UsageError("--data-dir is required");
+    if (s.broker.follow && s.broker.wait_for_followers > 0) {
+        throw UsageError("--wait-for-followers is for the leader, --follow for a follower");
+    }
     // Leave room for the rest of the request around the largest message.
     s.network.max_frame_bytes = std::max(s.network.max_frame_bytes, s.broker.max_message_bytes + 1024 * 1024);
     return s;

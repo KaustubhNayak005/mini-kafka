@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "broker/follower.h"
+#include "broker/follower_progress.h"
 #include "broker/group_coordinator.h"
 #include "broker/offset_store.h"
 #include "broker/topic_manager.h"
@@ -74,27 +76,45 @@ uint64_t message_bytes(const Record& record) {
     return total;
 }
 
+// A follower asks for what comes after its last record, and has everything up
+// to there. Checks that we have the same record, and counts it. True if that
+// confirmed messages.
+bool note_follower(const Topic& topic, const FetchRequest::Position& position, uint64_t follower) {
+    const auto ours = topic.partitions[position.partition]->checksum_before(position.offset);
+    if (ours && position.checksum != 0 && *ours != position.checksum) {
+        throw Error(ErrorCode::kLogsDiffer, "the records before the offset are not the same");
+    }
+    return !topic.confirmed.empty() && topic.confirmed[position.partition]->saved_by(follower, position.offset);
+}
+
 }  // namespace
 
 struct Broker::Impl {
     explicit Impl(BrokerOptions o)
         : options(std::move(o)),
           lock(lock_data_dir(options.data_dir)),
-          topics(options.data_dir / "topics", options.log),
+          topics(options.data_dir / "topics", options.log, options.wait_for_followers),
           offsets(options.data_dir / "offsets.log"),
           groups(topics, offsets) {
         if (options.max_message_bytes == 0 || options.max_message_bytes > kLargestMessageLimit) {
             throw Error(ErrorCode::kInvalidArgument, "the largest message must be between 1 byte and 32 MiB");
+        }
+        if (options.follow && options.wait_for_followers > 0) {
+            throw Error(ErrorCode::kInvalidArgument, "a follower cannot have followers of its own");
         }
         if (offsets.truncated_bytes() > 0) {
             std::fprintf(stderr, "recovered group progress: cut off %llu bytes of an unfinished write\n",
                          static_cast<unsigned long long>(offsets.truncated_bytes()));
         }
         groups.rewind_to_log_ends();
+        if (options.follow) {
+            follower = std::make_unique<Follower>(*options.follow, follower_number(options.data_dir), topics);
+        }
         background = std::thread([this] { run_background(); });
     }
 
     ~Impl() {
+        follower.reset();
         {
             std::lock_guard guard(background_mutex);
             stopping = true;
@@ -108,8 +128,9 @@ struct Broker::Impl {
     net::Reply dispatch(uint64_t connection, const RequestHeader& header, ByteReader& body, bool may_wait);
     net::Reply create_topic(uint32_t id, const CreateTopicRequest& request);
     net::Reply list_topics(uint32_t id);
-    net::Reply produce(uint32_t id, ProduceRequest request);
-    net::Reply fetch(uint32_t id, const FetchRequest& request, bool may_wait);
+    net::Reply produce(uint32_t id, ProduceRequest request, bool may_wait);
+    net::Reply fetch(uint64_t connection, uint32_t id, const FetchRequest& request, bool may_wait);
+    void throw_if_follower(Api api) const;
 
     void run_background();
     void flush_logs();
@@ -122,6 +143,8 @@ struct Broker::Impl {
     TopicManager topics;
     OffsetStore offsets;
     GroupCoordinator groups;
+    ConnectedFollowers followers;        // if this is a leader
+    std::unique_ptr<Follower> follower;  // if this is a follower
     std::function<void()> wake = [] {};
 
     std::mutex background_mutex;
@@ -141,6 +164,7 @@ void Broker::set_wake(std::function<void()> wake) {
 
 void Broker::disconnected(uint64_t connection) {
     impl_->groups.release(connection);
+    impl_->followers.disconnected(connection);
 }
 
 // Runs on a worker thread, where an exception would end the whole process.
@@ -166,23 +190,49 @@ net::Reply Broker::handle(uint64_t connection, std::string_view frame, bool may_
     }
 }
 
+// A follower is a copy and not a second place to work with: what it has may be
+// old, and what clients wrote to it would make it differ from the leader.
+void Broker::Impl::throw_if_follower(Api api) const {
+    if (!options.follow) return;
+    switch (api) {
+        case Api::kCreateTopic:
+        case Api::kProduce:
+        case Api::kFetch:
+        case Api::kJoinGroup:
+        case Api::kCommit:
+        case Api::kNack:
+        case Api::kDescribeGroup:
+            throw Error(ErrorCode::kNotLeader, "this broker only keeps a copy; its leader is " + options.follow->host +
+                                                   ":" + std::to_string(options.follow->port));
+        case Api::kPing:
+        case Api::kListTopics:
+        case Api::kDescribeTopic:
+        case Api::kListOffsets: return;
+    }
+}
+
 net::Reply Broker::Impl::dispatch(uint64_t connection, const RequestHeader& header, ByteReader& body, bool may_wait) {
     const uint32_t id = header.correlation_id;
+    throw_if_follower(header.api);
     switch (header.api) {
         case Api::kPing: decode_body<PingRequest>(body); return answer(id, Empty{});
         case Api::kCreateTopic: return create_topic(id, decode_body<CreateTopicRequest>(body));
-        case Api::kListTopics: decode_body<ListTopicsRequest>(body); return list_topics(id);
+        case Api::kListTopics: {
+            const auto request = decode_body<ListTopicsRequest>(body);
+            if (request.follower != 0) followers.seen(connection, request.follower);
+            return list_topics(id);
+        }
         case Api::kDescribeTopic: {
             const auto topic = topics.get(decode_body<DescribeTopicRequest>(body).topic);
             return answer(id, TopicInfo{topic->name, topic->config});
         }
-        case Api::kProduce: return produce(id, decode_body<ProduceRequest>(body));
-        case Api::kFetch: return fetch(id, decode_body<FetchRequest>(body), may_wait);
+        case Api::kProduce: return produce(id, decode_body<ProduceRequest>(body), may_wait);
+        case Api::kFetch: return fetch(connection, id, decode_body<FetchRequest>(body), may_wait);
         case Api::kListOffsets: {
             const auto request = decode_body<ListOffsetsRequest>(body);
             const auto topic = topics.get(request.topic);
             const Log& log = topic->partition(request.partition);
-            return answer(id, ListOffsetsResponse{log.start_offset(), log.end_offset()});
+            return answer(id, ListOffsetsResponse{log.start_offset(), topic->readable_end(request.partition)});
         }
         case Api::kJoinGroup: return answer(id, groups.join(connection, decode_body<JoinGroupRequest>(body)));
         case Api::kCommit: groups.commit(connection, decode_body<CommitRequest>(body)); return answer(id, Empty{});
@@ -207,7 +257,7 @@ net::Reply Broker::Impl::list_topics(uint32_t id) {
     return answer(id, list);
 }
 
-net::Reply Broker::Impl::produce(uint32_t id, ProduceRequest request) {
+net::Reply Broker::Impl::produce(uint32_t id, ProduceRequest request, bool may_wait) {
     const auto topic = topics.get(request.topic);
     Log& log = topic->partition(request.partition);
     if (request.records.empty()) throw Error(ErrorCode::kInvalidArgument, "there are no messages in the request");
@@ -221,17 +271,41 @@ net::Reply Broker::Impl::produce(uint32_t id, ProduceRequest request) {
                                                          std::to_string(options.max_message_bytes));
         }
     }
+    if (const uint32_t needed = options.wait_for_followers; needed > 0) {
+        if (const size_t connected = followers.count(); connected < needed) {
+            throw Error(ErrorCode::kTooFewFollowers, "nothing was saved: " + std::to_string(needed) +
+                                                         " follower(s) must have each message, but " +
+                                                         std::to_string(connected) + " are connected");
+        }
+    }
     const uint64_t base = log.append(request.records);
     wake();
-    return answer(id, ProduceResponse{base});
+
+    // Without followers to wait for, this is true already.
+    const auto confirmed = [topic, partition = request.partition, end = base + request.records.size()] {
+        return topic->readable_end(partition) >= end;
+    };
+    const auto finish = [id, base, confirmed] {
+        if (confirmed()) return answer(id, ProduceResponse{base});
+        return reply_with(error_frame(id, ErrorCode::kNotConfirmed,
+                                      "saved at offset " + std::to_string(base) +
+                                          ", but too few followers have it yet; sending it again can make a copy"));
+    };
+    if (confirmed() || !may_wait) return finish();
+    // Not in this thread: the followers' requests need it.
+    net::Reply reply;
+    reply.wait = net::Reply::Wait{confirmed, options.follower_timeout, finish};
+    return reply;
 }
 
-net::Reply Broker::Impl::fetch(uint32_t id, const FetchRequest& request, bool may_wait) {
+net::Reply Broker::Impl::fetch(uint64_t connection, uint32_t id, const FetchRequest& request, bool may_wait) {
     if (request.positions.empty() || request.positions.size() > kMaxPartitions) {
         throw Error(ErrorCode::kInvalidArgument, "a fetch must name between 1 and 1024 partitions");
     }
     const auto topic = topics.get(request.topic);
     for (const auto& position : request.positions) topic->partition(position.partition);  // all must exist
+    const bool from_follower = request.follower != 0;
+    if (from_follower) followers.seen(connection, request.follower);
 
     struct Part {
         FetchedPartition info;
@@ -241,20 +315,24 @@ net::Reply Broker::Impl::fetch(uint32_t id, const FetchRequest& request, bool ma
     const uint64_t per_partition = std::min<uint64_t>(request.max_bytes, kMaxFetchPerPartition);
     uint64_t budget = kMaxFetchTotal;
     bool nothing_to_say = true;
+    bool confirmed_more = false;
     for (const auto& position : request.positions) {
         const Log& log = topic->partition(position.partition);
         Part part;
         part.info.partition = position.partition;
         try {
+            // A follower must get what is not confirmed yet, or it never would be.
+            if (from_follower && note_follower(*topic, position, request.follower)) confirmed_more = true;
+            const uint64_t limit = from_follower ? Log::kNoLimit : topic->readable_end(position.partition);
             if (budget > 0) {
-                Log::ReadResult result = log.read(position.offset, std::min(per_partition, budget));
+                Log::ReadResult result = log.read(position.offset, std::min(per_partition, budget), limit);
                 part.info.start_offset = result.start_offset;
-                part.info.end_offset = result.end_offset;
+                part.info.end_offset = std::min(result.end_offset, limit);
                 part.data = std::move(result.data);
                 budget -= std::min(budget, part.data.length);
             } else {
                 part.info.start_offset = log.start_offset();
-                part.info.end_offset = log.end_offset();
+                part.info.end_offset = std::min(log.end_offset(), limit);
             }
         } catch (const Error& e) {
             // One partition's trouble must not hold up the others.
@@ -265,12 +343,14 @@ net::Reply Broker::Impl::fetch(uint32_t id, const FetchRequest& request, bool ma
         if (part.data.length > 0 || part.info.error != ErrorCode::kNone) nothing_to_say = false;
         parts.push_back(std::move(part));
     }
+    if (confirmed_more) wake();  // for the producers and consumers that wait for it
 
     net::Reply reply;
     if (nothing_to_say && may_wait && request.max_wait_ms > 0) {
-        const auto ready = [topic, positions = request.positions] {
+        const auto ready = [topic, from_follower, positions = request.positions] {
             return std::any_of(positions.begin(), positions.end(), [&](const auto& position) {
-                return topic->partitions[position.partition]->end_offset() > position.offset;
+                const uint32_t p = position.partition;
+                return (from_follower ? topic->partitions[p]->end_offset() : topic->readable_end(p)) > position.offset;
             });
         };
         const std::chrono::milliseconds limit(std::min(request.max_wait_ms, kMaxFetchWaitMs));
@@ -328,7 +408,8 @@ void Broker::Impl::enforce_retention() {
         for (size_t p = 0; p < topic->partitions.size(); ++p) {
             const std::string name = topic->name + "/" + std::to_string(p);
             attempt("clean up " + name, [&] {
-                const size_t deleted = topic->partitions[p]->enforce_retention(now_ms());
+                const uint64_t confirmed = topic->readable_end(static_cast<uint32_t>(p));
+                const size_t deleted = topic->partitions[p]->enforce_retention(now_ms(), confirmed);
                 if (deleted > 0) std::fprintf(stderr, "deleted %zu old segment(s) of %s\n", deleted, name.c_str());
             });
         }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,9 @@ struct ClientOptions {
     uint16_t port = 9092;
     std::chrono::milliseconds connect_timeout{5'000};
     std::chrono::milliseconds request_timeout{30'000};  // on top of a fetch's own max_wait_ms
+    // If this becomes true, waiting for the broker soon ends with a
+    // ConnectionError. Must outlive the client.
+    const std::atomic<bool>* cancelled = nullptr;
 };
 
 // One connection to the broker with a function for every request. It connects
@@ -38,7 +42,7 @@ public:
     void ping();
 
     void create_topic(const std::string& name, const protocol::TopicConfig& config = {});
-    std::vector<protocol::TopicInfo> list_topics();
+    std::vector<protocol::TopicInfo> list_topics(uint64_t follower = 0);  // see ListTopicsRequest
     protocol::TopicInfo describe_topic(const std::string& name);
     protocol::ListOffsetsResponse list_offsets(const std::string& topic, uint32_t partition);
 
