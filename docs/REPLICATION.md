@@ -59,7 +59,7 @@ For each partition, the leader keeps one number: **everything before it is confi
 | 2 | 110 | two followers have everything before 110 |
 | 3 | 95 | all three have everything before 95 |
 
-- It never moves backwards while the leader runs.
+- It never moves backwards while the leader runs, and it is never before the leader's oldest message.
 - **Why must consumers wait for it?** Suppose a consumer reads 119 and ships the order. Then the leader's disk dies and the first follower takes over. It has never heard of 119, and will give that number to another message.
 - Followers must be allowed to read *past* the confirmed end. Otherwise nothing new would ever be copied, and the end would never move.
 
@@ -80,10 +80,11 @@ One catch: today a parked request is simply *handled again* when it wakes up. Fo
 | Field | Type | |
 |---|---|---|
 | follower | `u64` | a random number the follower makes up once and keeps in its data folder |
-| checksums | list of `u32` | for each position: the checksum of the follower's last record, just before that offset |
+| checksums | list of `u32` | for each position: the checksum of the follower's last record, just before that offset; 0 if its log is empty |
 
 - **Why a fixed number and not the connection?** After a reconnect, the old connection can linger for a while. One follower would then count as two.
 - **Why the checksum?** The leader compares it with its own record at that offset. Only if they match does the follower's position count. This notices a log that is *different*, not just shorter.
+- **What if there is nothing to compare?** If the follower asks for exactly the leader's oldest message, the leader no longer has the record before it. This is normal for a new follower (both start at 0) and for one that starts over after retention. The position then counts without a comparison. That cannot confirm anything by mistake: the confirmed end is never before the leader's oldest message, so a position right there does not move it. From the next message on, there is something to compare again.
 
 New errors:
 
@@ -111,10 +112,16 @@ The records are saved byte for byte as they arrive, after checking each checksum
 | **Follower disappears without closing its connection** | The leader notices after about a minute (TCP keep-alive). Until then producers get error 16. |
 | **Follower is behind retention**: the leader has already deleted what it needs next | It deletes its own old records for that partition and continues at the leader's oldest message. A log cannot have a gap. It only gives up records that the leader has deleted too. |
 | **Follower's log is longer than the leader's, or different** | It stops copying that partition, keeps every byte, and prints what is wrong. A person decides. See below. |
-| **Leader restarts** | It does not remember how far the followers were, so at first nothing counts as confirmed. Consumers wait, without an error, until N followers have reported. Committed group positions are not touched. |
+| **Leader restarts** | It does not remember how far the followers were, so the confirmed end starts again at its oldest message. Consumers wait, without an error, until N followers have reported. Committed group positions are not touched. |
 | **Leader is gone for good** | See [Taking over](#taking-over-by-hand). |
 
 While N is above 0, retention on the leader only deletes confirmed messages.
+
+### Dead letters do not wait
+
+When a message has failed too often, the leader copies it to the dead-letter topic, flushes, and moves the group on. It will do so without waiting for a follower, even if none is connected. Readers of the dead-letter topic see the copy once it is confirmed, like any other message.
+
+What if the leader's disk dies before a follower has the copy? Group positions are not copied, so after a takeover the group starts at the oldest message, gets the bad message again, and it ends up in the dead-letter topic once more. This works as long as the new leader still has the original. If a follower was cut off for so long that its own retention deleted the original meanwhile, the message is gone.
 
 ### Why a longer log is not simply cut
 
@@ -148,12 +155,13 @@ It costs time: each message now waits for a second flush and two trips over the 
 - leaving out a slow follower automatically (Kafka's in-sync replicas): here N stays fixed, and while one of the needed followers catches up, producers wait for it
 - remembering the confirmed end across restarts of the leader
 
-**How sure is the checksum comparison?** It looks at the last record only, and two different records share a checksum about once in 4 billion. Kafka and Raft number each leader's time in office (epoch, term) and compare those, which is exact. They need that because their leaders change. Here the leader is fixed, and the rule above already keeps the logs equal; the checksum is a second lock on the door.
+**How sure is the checksum comparison?** It looks at the last record only, and two different records share a checksum about once in 4 billion. If the leader has just deleted that record, a difference in the follower's older records goes unnoticed. Kafka and Raft number each leader's time in office (epoch, term) and compare those, which is exact. They need that because their leaders change. Here the leader is fixed, and the rule above already keeps the logs equal; the checksum is a second lock on the door.
 
 ## How it will be tested
 
 - **Crash test:** the real servers run with N = 1 while producers write and a consumer reads. Leader and follower are killed at random moments and restarted. At the end the leader's folder is taken away and the follower takes over. Every confirmed message, and every message the consumer has seen, must be there at the same offset.
 - **Each row of the table above** gets its own test, including a kill in the middle of "delete the old records and continue".
+- **A dead letter that no follower has copied:** take over, and check that the group gets the original message again.
 - **The confirmed end** is a small class without files or network, tested with plain numbers.
 - All of it in release, with ASan+UBSan and with TSan.
 
