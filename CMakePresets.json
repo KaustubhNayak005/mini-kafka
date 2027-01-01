@@ -39,13 +39,28 @@
       "description": "Stops at data races between threads.",
       "inherits": "base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "MK_SANITIZE": "thread" }
+    },
+    {
+      "name": "fuzz",
+      "displayName": "Fuzzers",
+      "description": "Searches for inputs that break the decoders and the recovery. Needs Clang.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "MK_BUILD_FUZZERS": "ON",
+        "MK_BUILD_TESTS": "OFF",
+        "MK_BUILD_BENCH": "OFF",
+        "MK_SANITIZE": "address,undefined"
+      }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
     { "name": "debug", "configurePreset": "debug" },
     { "name": "asan", "configurePreset": "asan" },
-    { "name": "tsan", "configurePreset": "tsan" }
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "fuzz", "configurePreset": "fuzz" }
   ],
   "testPresets": [
     {

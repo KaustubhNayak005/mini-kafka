@@ -16,6 +16,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MK_BUILD_TESTS "Build the tests" ON)
 option(MK_BUILD_BENCH "Build the benchmark" ON)
+option(MK_BUILD_FUZZERS "Build the fuzzers (needs Clang)" OFF)
 option(MK_WERROR "Treat compiler warnings as errors" OFF)
 set(MK_SANITIZE "" CACHE STRING "Sanitizers to build with: 'address,undefined' or 'thread'")
 
@@ -26,6 +27,11 @@ endif()
 if(MK_SANITIZE)
   add_compile_options(-fsanitize=${MK_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
   add_link_options(-fsanitize=${MK_SANITIZE})
+endif()
+
+if(MK_BUILD_FUZZERS)
+  # Lets the fuzzer see which code an input reaches.
+  add_compile_options(-fsanitize=fuzzer-no-link)
 endif()
 
 find_package(Threads REQUIRED)
@@ -70,6 +76,14 @@ if(MK_BUILD_BENCH)
   target_link_libraries(minikafka-bench PRIVATE mk_client)
   add_executable(minikafka-experiments bench/experiments.cpp)
   target_link_libraries(minikafka-experiments PRIVATE mk_broker mk_client)
+endif()
+
+if(MK_BUILD_FUZZERS)
+  foreach(fuzzer protocol_fuzzer recovery_fuzzer)
+    add_executable(${fuzzer} fuzz/${fuzzer}.cpp)
+    target_link_libraries(${fuzzer} PRIVATE mk_protocol)
+    target_link_options(${fuzzer} PRIVATE -fsanitize=fuzzer)
+  endforeach()
 endif()
 
 if(MK_BUILD_TESTS)

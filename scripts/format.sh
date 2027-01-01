@@ -16,7 +16,7 @@ if ! "$clang_format" --version | grep -qF "$wanted"; then
   echo "note: CI uses clang-format $wanted, this is $("$clang_format" --version)" >&2
 fi
 
-mapfile -t files < <(find src client cli bench tests -type f \( -name '*.h' -o -name '*.cpp' \) | sort)
+mapfile -t files < <(find src client cli bench fuzz tests -type f \( -name '*.h' -o -name '*.cpp' \) | sort)
 
 case "${1:-}" in
   "") "$clang_format" -i "${files[@]}" && echo "formatted ${#files[@]} files" ;;

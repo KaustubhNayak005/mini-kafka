@@ -29,14 +29,22 @@ ctest --test-dir ~/mk-build --output-on-failure
    cmake --preset tsan && cmake --build --preset tsan -j && ctest --preset tsan   # data races
    ```
 
-2. **Format the code** with the version CI uses:
+2. **Changed a decoder, the record format or the recovery? Let the fuzzers run for a minute.** They invent inputs until something breaks, and save the one that did it as `crash-...`. They need Clang.
+
+   ```bash
+   cmake --preset fuzz && cmake --build --preset fuzz -j
+   build/fuzz/protocol_fuzzer -max_total_time=60     # bytes from the network
+   build/fuzz/recovery_fuzzer -max_total_time=60     # damaged log files
+   ```
+
+3. **Format the code** with the version CI uses:
 
    ```bash
    pip install clang-format==19.1.7
    scripts/format.sh            # or --check to only look
    ```
 
-3. **Try the demo**: `scripts/demo.sh build/release`
+4. **Try the demo**: `scripts/demo.sh build/release`
 
 ## Style
 
