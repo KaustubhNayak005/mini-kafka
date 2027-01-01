@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" width="960" height="480" role="img" aria-label="Each consumer of a group has a fixed share of the partitions. A message that keeps failing is copied to a dead-letter topic before the group moves on." font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Each consumer of a group has a fixed share of the partitions. A message that keeps failing is copied to a dead-letter topic before the group moves on.</title>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a8a8a"/></marker><marker id="b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#257de0"/></marker><marker id="r" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc3c3d"/></marker><marker id="o" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e0672a"/></marker><marker id="g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#008a17"/></marker></defs>
+  <rect width="960" height="480" rx="10" fill="#ffffff"/>
+  <text x="20" y="34" font-size="15" text-anchor="start" fill="#191919" font-weight="600">Who reads what</text>
+  <text x="20" y="54" font-size="12" text-anchor="start" fill="#5f5f5f">partition number % number of consumers</text>
+  <rect x="20" y="72" width="130" height="44" rx="8" fill="#e6f1fe" stroke="#257de0" stroke-width="1.5"/>
+  <text x="85.0" y="98.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Partition 0</text>
+  <rect x="20" y="134" width="130" height="44" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="85.0" y="160.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Partition 1</text>
+  <rect x="20" y="196" width="130" height="44" rx="8" fill="#e2f5e5" stroke="#008a17" stroke-width="1.5"/>
+  <text x="85.0" y="222.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Partition 2</text>
+  <rect x="20" y="258" width="130" height="44" rx="8" fill="#e6f1fe" stroke="#257de0" stroke-width="1.5"/>
+  <text x="85.0" y="284.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Partition 3</text>
+  <rect x="20" y="320" width="130" height="44" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="85.0" y="346.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Partition 4</text>
+  <rect x="20" y="382" width="130" height="44" rx="8" fill="#e2f5e5" stroke="#008a17" stroke-width="1.5"/>
+  <text x="85.0" y="408.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Partition 5</text>
+  <rect x="270" y="120" width="120" height="58" rx="8" fill="#e6f1fe" stroke="#257de0" stroke-width="1.5"/>
+  <text x="330.0" y="145.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Consumer 0</text>
+  <text x="330.0" y="163.5" font-size="12" text-anchor="middle" fill="#5f5f5f">of 3</text>
+  <polyline points="152,94 268,141" fill="none" stroke="#257de0" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#b)"/>
+  <polyline points="152,280 268,157" fill="none" stroke="#257de0" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#b)"/>
+  <rect x="270" y="244" width="120" height="58" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="330.0" y="269.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Consumer 1</text>
+  <text x="330.0" y="287.5" font-size="12" text-anchor="middle" fill="#5f5f5f">of 3</text>
+  <polyline points="152,156 268,265" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <polyline points="152,342 268,281" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <rect x="270" y="368" width="120" height="58" rx="8" fill="#e2f5e5" stroke="#008a17" stroke-width="1.5"/>
+  <text x="330.0" y="393.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Consumer 2</text>
+  <text x="330.0" y="411.5" font-size="12" text-anchor="middle" fill="#5f5f5f">of 3</text>
+  <polyline points="152,218 268,389" fill="none" stroke="#008a17" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#g)"/>
+  <polyline points="152,404 268,405" fill="none" stroke="#008a17" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#g)"/>
+  <line x1="430" y1="20" x2="430" y2="460" stroke="#d6d6d6" stroke-width="1.2"/>
+  <text x="456" y="34" font-size="15" text-anchor="start" fill="#191919" font-weight="600">When a message fails</text>
+  <text x="456" y="54" font-size="12" text-anchor="start" fill="#5f5f5f">only its own partition waits</text>
+  <rect x="456" y="84" width="150" height="56" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="531.0" y="108.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Handle message</text>
+  <text x="531.0" y="126.5" font-size="12" text-anchor="middle" fill="#5f5f5f">in the consumer</text>
+  <rect x="700" y="84" width="200" height="56" rx="8" fill="#e2f5e5" stroke="#008a17" stroke-width="1.5"/>
+  <text x="800.0" y="108.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Commit</text>
+  <text x="800.0" y="126.5" font-size="12" text-anchor="middle" fill="#5f5f5f">"continue after this one"</text>
+  <polyline points="608,112 698,112" fill="none" stroke="#008a17" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#g)"/>
+  <text x="653.0" y="105" font-size="12" text-anchor="middle" fill="#191919">works</text>
+  <rect x="456" y="198" width="150" height="70" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="531.0" y="221.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Count the failure</text>
+  <text x="531.0" y="239.5" font-size="12" text-anchor="middle" fill="#5f5f5f">saved by the broker,</text>
+  <text x="531.0" y="255.5" font-size="12" text-anchor="middle" fill="#5f5f5f">survives restarts</text>
+  <polyline points="531,142 531,196" fill="none" stroke="#dc3c3d" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#r)"/>
+  <text x="540" y="174" font-size="12" text-anchor="start" fill="#191919">fails</text>
+  <rect x="700" y="198" width="200" height="70" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="800.0" y="221.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Wait, then try again</text>
+  <text x="800.0" y="239.5" font-size="12" text-anchor="middle" fill="#5f5f5f">1 s, 2 s, 4 s, ...</text>
+  <text x="800.0" y="255.5" font-size="12" text-anchor="middle" fill="#5f5f5f">at most a minute</text>
+  <polyline points="608,233 698,233" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="653" y="226" font-size="12" text-anchor="middle" fill="#191919">not the last try</text>
+  <polyline points="902,233 928,233 928,66 531,66 531,82" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <rect x="456" y="330" width="210" height="76" rx="8" fill="#fbe3e3" stroke="#dc3c3d" stroke-width="1.5"/>
+  <text x="561.0" y="356.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">First: copy it to orders.dlq</text>
+  <text x="561.0" y="374.5" font-size="12" text-anchor="middle" fill="#5f5f5f">with the reason in its headers,</text>
+  <text x="561.0" y="390.5" font-size="12" text-anchor="middle" fill="#5f5f5f">and flush the copy</text>
+  <polyline points="531,270 531,328" fill="none" stroke="#dc3c3d" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#r)"/>
+  <text x="540" y="304" font-size="12" text-anchor="start" fill="#191919">last try (5th by default)</text>
+  <rect x="734" y="330" width="166" height="76" rx="8" fill="#e2f5e5" stroke="#008a17" stroke-width="1.5"/>
+  <text x="817.0" y="356.5" font-size="13" text-anchor="middle" fill="#191919" font-weight="600">Then: move on</text>
+  <text x="817.0" y="374.5" font-size="12" text-anchor="middle" fill="#5f5f5f">commit the next</text>
+  <text x="817.0" y="390.5" font-size="12" text-anchor="middle" fill="#5f5f5f">offset</text>
+  <polyline points="668,368 732,368" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="456" y="434" font-size="12" text-anchor="start" fill="#5f5f5f">A crash between the two steps leaves the message in both places.</text>
+  <text x="456" y="451" font-size="12" text-anchor="start" fill="#5f5f5f">In the other order, it could be in neither.</text>
+</svg>

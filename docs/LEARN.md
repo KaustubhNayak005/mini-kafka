@@ -2,7 +2,7 @@
 
 This guide explains the whole project from zero. No knowledge of Kafka, databases or networking is needed. Each step has one idea, an everyday comparison, and what would go wrong without it.
 
-**How to use it:** read part 1 slowly, a few steps per day. Do the experiments in part 2: seeing it happen is worth more than reading it twice. Then read the code in the order of part 3. Part 4 has questions to test yourself.
+**How to use it:** read part 1 slowly, a few steps per day. Do the experiments in part 2: seeing it happen is worth more than reading it twice. Then read the code in the order of part 3. Part 4 has questions to test yourself. After that, [HLD-LLD.md](HLD-LLD.md) shows the whole design in pictures and in more detail, and [EVALUATION.md](EVALUATION.md) measures what each decision brings.
 
 There is also a short animation, [message-life.html](message-life.html). Open it in a browser. It shows a simplified record (only a length and the message). The real one has a checksum, a number, a time and more, as you will see in steps 4 and 5.
 

@@ -1,6 +1,6 @@
 # Architecture
 
-mini-kafka is a message broker that runs on one machine. Programs send it messages, it writes them to files, and other programs read them later at their own pace. This document explains how it works, why it was built this way, and where its limits are. New to the topic? Start with [LEARN.md](LEARN.md).
+mini-kafka is a message broker that runs on one machine. Programs send it messages, it writes them to files, and other programs read them later at their own pace. This document explains how it works, why it was built this way, and where its limits are. New to the topic? Start with [LEARN.md](LEARN.md). For pictures and a tour of the classes, see [HLD-LLD.md](HLD-LLD.md). For measurements, see [EVALUATION.md](EVALUATION.md).
 
 ## The parts
 

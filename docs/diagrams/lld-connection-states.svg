@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" width="960" height="380" role="img" aria-label="A connection is reading, busy, waiting or sending. It has one request in progress at a time." font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>A connection is reading, busy, waiting or sending. It has one request in progress at a time.</title>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a8a8a"/></marker><marker id="b" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#257de0"/></marker><marker id="r" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc3c3d"/></marker><marker id="o" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e0672a"/></marker><marker id="g" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#008a17"/></marker></defs>
+  <rect width="960" height="380" rx="10" fill="#ffffff"/>
+  <rect x="40" y="120" width="170" height="70" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="125.0" y="143.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Reading</text>
+  <text x="125.0" y="161.5" font-size="12" text-anchor="middle" fill="#5f5f5f">collect bytes until a</text>
+  <text x="125.0" y="177.5" font-size="12" text-anchor="middle" fill="#5f5f5f">request is complete</text>
+  <rect x="330" y="120" width="170" height="70" rx="8" fill="#e6f1fe" stroke="#257de0" stroke-width="1.5"/>
+  <text x="415.0" y="143.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Busy</text>
+  <text x="415.0" y="161.5" font-size="12" text-anchor="middle" fill="#5f5f5f">a worker has the</text>
+  <text x="415.0" y="177.5" font-size="12" text-anchor="middle" fill="#5f5f5f">request</text>
+  <rect x="620" y="120" width="170" height="70" rx="8" fill="#ffffff" stroke="#b9b9b9" stroke-width="1.5"/>
+  <text x="705.0" y="143.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Sending</text>
+  <text x="705.0" y="161.5" font-size="12" text-anchor="middle" fill="#5f5f5f">header, then</text>
+  <text x="705.0" y="177.5" font-size="12" text-anchor="middle" fill="#5f5f5f">sendfile()</text>
+  <rect x="330" y="270" width="170" height="70" rx="8" fill="#e6f1fe" stroke="#257de0" stroke-width="1.5"/>
+  <text x="415.0" y="293.5" font-size="14" text-anchor="middle" fill="#191919" font-weight="600">Waiting</text>
+  <text x="415.0" y="311.5" font-size="12" text-anchor="middle" fill="#5f5f5f">a fetch with nothing</text>
+  <text x="415.0" y="327.5" font-size="12" text-anchor="middle" fill="#5f5f5f">to read yet</text>
+  <polyline points="212,155 328,155" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="270.0" y="148" font-size="12" text-anchor="middle" fill="#191919">request complete</text>
+  <polyline points="502,155 618,155" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="560.0" y="148" font-size="12" text-anchor="middle" fill="#191919">answer ready</text>
+  <polyline points="705,118 705,60 125,60 125,118" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="415" y="52" font-size="12" text-anchor="middle" fill="#191919">all sent: next request</text>
+  <polyline points="380,192 380,268" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="372" y="234" font-size="12" text-anchor="end" fill="#191919">nothing yet</text>
+  <polyline points="450,268 450,192" fill="none" stroke="#8a8a8a" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
+  <text x="458" y="234" font-size="12" text-anchor="start" fill="#191919">new message, or time is up</text>
+  <text x="620" y="262" font-size="13" text-anchor="start" fill="#191919" font-weight="600">The connection is closed when</text>
+  <text x="620" y="284" font-size="12.5" text-anchor="start" fill="#191919">– the client hangs up</text>
+  <text x="620" y="302" font-size="12.5" text-anchor="start" fill="#191919">– the request is malformed or too large</text>
+  <text x="620" y="320" font-size="12.5" text-anchor="start" fill="#191919">– it stands still half-way for 60 seconds</text>
+  <text x="620" y="338" font-size="12.5" text-anchor="start" fill="#191919">– memory for large requests runs out</text>
+</svg>
