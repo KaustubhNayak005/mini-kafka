@@ -90,7 +90,7 @@ Why does killing the broker lose nothing, even with `never`? After `pwrite`, the
 
 ![A fetch is answered with a description of a piece of a file, which the kernel sends to the socket](diagrams/hld-read-path.svg)
 
-The worker does not read the messages. It only finds out **where** they are: this file, this position, this many bytes. Then `sendfile()` lets the kernel copy them from the file to the socket. They never enter the broker's own memory. This is often called **zero copy**, although the kernel still has to handle the data.
+The worker does not load the messages. It only finds out **where** they are: this file, this position, this many bytes. For that it reads a few kilobytes of the file (2.3). Then `sendfile()` lets the kernel copy the messages from the file to the socket, without a detour through the broker's own memory. This is often called **zero copy**, although the kernel still has to handle the data.
 
 If there is nothing to read, the request is not answered but **parked** (long polling), for as long as the consumer allows, at most 60 seconds.
 
@@ -375,7 +375,7 @@ Only the owner of a partition may commit or report failures, and a connection ha
 | A client's computer disappears | TCP keep-alive notices after about a minute, its partitions become free |
 | A second broker uses the same folder | refuses to start (`flock` on a file named `LOCK`) |
 | Too many open files | stops accepting for 100 ms, then tries again |
-| `SIGTERM` or Ctrl-C | finishes the running requests, flushes, ends |
+| `SIGTERM` or Ctrl-C | finishes the requests it has started, closes all connections, flushes, ends |
 
 ## 2.12 Default values
 
