@@ -3,11 +3,13 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <functional>
 #include <future>
 #include <map>
 
@@ -56,6 +58,7 @@ public:
     std::atomic<int> handled{0};
     std::atomic<int> gone{0};
     std::atomic<bool> data_ready{false};
+    std::function<void()> before_waiting;  // runs after the handler has found nothing
 
 private:
     Reply answer(std::string_view frame, bool may_wait) {
@@ -63,6 +66,7 @@ private:
         if (frame == "slow") std::this_thread::sleep_for(100ms);
         if (frame == "bye") reply.close = true;
         if (frame.starts_with("wait") && !data_ready && may_wait) {
+            if (before_waiting) before_waiting();
             reply.wait = Reply::Wait{[this] { return data_ready.load(); }, frame == "wait" ? 5000ms : 80ms};
             return reply;
         }
@@ -380,20 +384,19 @@ TEST_F(ServerTest, WaitingRequestIsAnsweredWhenTimeIsUp) {
     EXPECT_GE(std::chrono::steady_clock::now() - start_time, 80ms);
 }
 
+// The handler has looked and found nothing, then the data arrives, and its
+// wake-up finds nobody waiting yet.
 TEST_F(ServerTest, DataArrivingJustBeforeTheWaitStartsIsNotMissed) {
     Server& server = start();
-    for (int i = 0; i < 200; ++i) {
-        handler_->data_ready = false;
-        Peer peer(server.port());
-        std::thread producer([&] {
-            handler_->data_ready = true;
-            server.wake();
-        });
-        const auto start_time = std::chrono::steady_clock::now();
-        EXPECT_EQ(peer.ask("wait"), "echo:wait");
-        EXPECT_LT(std::chrono::steady_clock::now() - start_time, 3s) << "round " << i;
-        producer.join();
-    }
+    handler_->before_waiting = [&] {
+        handler_->data_ready = true;
+        server.wake();
+        std::this_thread::sleep_for(50ms);  // the network thread deals with the wake-up
+    };
+    Peer peer(server.port());
+    const auto start_time = std::chrono::steady_clock::now();
+    EXPECT_EQ(peer.ask("wait"), "echo:wait");
+    EXPECT_LT(std::chrono::steady_clock::now() - start_time, 3s);
 }
 
 TEST_F(ServerTest, ClientLeavingWhileWaitingDoesNotLeaveTheServerSpinning) {
@@ -477,4 +480,43 @@ TEST_F(ServerTest, PortInUseIsAClearError) {
     } catch (const Error& e) {
         EXPECT_THAT(e.what(), testing::HasSubstr("Address already in use"));
     }
+}
+
+// The connections that exist go on, and new ones are only delayed.
+TEST_F(ServerTest, RunningOutOfFileDescriptorsOnlyDelaysNewClients) {
+    const uint16_t port = start().port();
+    Peer old(port);
+    ASSERT_EQ(old.ask("before"), "echo:before");
+
+    UniqueFd late(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    rlimit usual{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &usual), 0);
+    rlimit none = usual;
+    none.rlim_cur = 1;  // what is open stays open, but nothing new can be opened
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &none), 0);
+    const int connected = ::connect(late.get(), reinterpret_cast<sockaddr*>(&address), sizeof address);
+    const double cpu_before = cpu_seconds();
+    std::this_thread::sleep_for(300ms);
+    const double cpu = cpu_seconds() - cpu_before;
+    const size_t accepted = server_->connection_count();
+    const std::string answer = old.ask("meanwhile");
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &usual), 0);
+
+    EXPECT_EQ(connected, 0);  // Linux completes the connection, the server cannot take it yet
+    EXPECT_EQ(accepted, 1u);
+    EXPECT_EQ(answer, "echo:meanwhile");
+    EXPECT_LT(cpu, 0.15) << "the server tried again and again without a break";
+
+    const std::string frame = frame_of("after");
+    ASSERT_EQ(::send(late.get(), frame.data(), frame.size(), MSG_NOSIGNAL), static_cast<ssize_t>(frame.size()));
+    const timeval limit{10, 0};
+    ::setsockopt(late.get(), SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    std::string got(4 + 10, '\0');
+    ASSERT_EQ(::recv(late.get(), got.data(), got.size(), MSG_WAITALL), static_cast<ssize_t>(got.size()));
+    EXPECT_EQ(got, frame_of("echo:after"));
 }
