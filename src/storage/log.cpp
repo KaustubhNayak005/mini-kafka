@@ -94,20 +94,39 @@ uint64_t Log::append(std::vector<Record>& records) {
             encode_record(encoded, record);
         }
 
-        if (segments_.back()->size() > 0 && segments_.back()->size() + encoded.size() > options_.segment_bytes) {
-            roll_locked();
-        }
-        try {
-            segments_.back()->append(encoded, records.size());
-        } catch (const Error&) {
-            failed_ = segments_.back()->broken();
-            throw;
-        }
-        end = offset;
-        if (options_.fsync != FsyncMode::kAlways) set_readable_locked(end_mark_locked());
+        end = write_locked(encoded, records.size());
     }
     if (options_.fsync == FsyncMode::kAlways) sync_through(end);
     return base;
+}
+
+uint64_t Log::append_copy(std::string_view fetched) {
+    uint64_t end = 0;
+    {
+        std::lock_guard lock(mutex_);
+        throw_if_failed_locked();
+        end = segments_.back()->next_offset();
+        const GoodStart good = good_start(fetched, end);
+        if (good.records > 0) end = write_locked(fetched.substr(0, good.bytes), good.records);
+    }
+    if (options_.fsync == FsyncMode::kAlways) sync_through(end);
+    return end;
+}
+
+// Adds encoded records to the active segment, or to a new one if they no longer
+// fit. Returns the new end of the log.
+uint64_t Log::write_locked(std::string_view encoded, uint64_t record_count) {
+    if (segments_.back()->size() > 0 && segments_.back()->size() + encoded.size() > options_.segment_bytes) {
+        roll_locked();
+    }
+    try {
+        segments_.back()->append(encoded, record_count);
+    } catch (const Error&) {
+        failed_ = segments_.back()->broken();
+        throw;
+    }
+    if (options_.fsync != FsyncMode::kAlways) set_readable_locked(end_mark_locked());
+    return segments_.back()->next_offset();
 }
 
 void Log::roll_locked() {

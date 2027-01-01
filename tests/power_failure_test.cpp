@@ -283,6 +283,7 @@ struct Case {
     FsyncMode fsync;
     bool killed_first;
     bool retention;
+    bool copied = false;  // the records arrive as on a follower, already numbered
 };
 
 void PrintTo(const Case& c, std::ostream* out) {
@@ -316,7 +317,16 @@ protected:
                 for (int i = 0; i < 14; ++i) {
                     std::vector<Record> batch(1 + random() % 3);
                     for (Record& r : batch) r.value = std::to_string(random()) + std::string(random() % 90, 'v');
-                    log.append(batch);
+                    if (GetParam().copied) {
+                        std::string fetched;
+                        for (size_t k = 0; k < batch.size(); ++k) {
+                            batch[k].offset = log.end_offset() + k;
+                            encode_record(fetched, batch[k]);
+                        }
+                        log.append_copy(fetched);
+                    } else {
+                        log.append(batch);
+                    }
                     promise();
                     if (GetParam().retention && random() % 4 == 0) {
                         // The old segments may go from here on, even if the kill
@@ -404,6 +414,8 @@ constexpr Case kCases[] = {
     {"AlwaysWithDeletingAfterAKill", FsyncMode::kAlways, true, true},
     {"Never", FsyncMode::kNever, false, false},
     {"NeverWithDeletingAfterAKill", FsyncMode::kNever, true, true},
+    {"AlwaysOnAFollower", FsyncMode::kAlways, false, false, true},
+    {"AlwaysOnAFollowerAfterAKill", FsyncMode::kAlways, true, false, true},
 };
 INSTANTIATE_TEST_SUITE_P(Fsync, PowerFailure, testing::ValuesIn(kCases),
                          [](const auto& test) { return test.param.name; });

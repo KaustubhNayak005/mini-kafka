@@ -44,6 +44,12 @@ public:
     // once they are on disk; callers that arrive together share one fsync.
     uint64_t append(std::vector<Record>& records);
 
+    // For a follower: saves records that already have their offsets, byte for
+    // byte as the leader sent them. They must continue this log without a gap;
+    // good_start() decides how many are taken. Returns the offset to ask for
+    // next. With kAlways everything before it is on disk by then.
+    uint64_t append_copy(std::string_view fetched);
+
     struct ReadResult {
         FileSlice data;  // whole records, except that the last may be cut off
         uint64_t start_offset = 0;
@@ -85,6 +91,7 @@ private:
 
     Mark end_mark_locked() const;
     void set_readable_locked(const Mark& mark);
+    uint64_t write_locked(std::string_view encoded, uint64_t record_count);
     void roll_locked();
     void sync_through(uint64_t offset);
     void throw_if_failed_locked() const;

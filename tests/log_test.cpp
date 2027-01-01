@@ -69,6 +69,22 @@ std::vector<fs::path> files_with(const fs::path& dir, const std::string& extensi
     return files;
 }
 
+// The records of a log as they are on disk, whatever files they are in.
+std::string stored_bytes(const fs::path& dir) {
+    std::string all;
+    for (const fs::path& file : files_with(dir, ".log")) all += read_file(file);
+    return all;
+}
+
+// What a follower does: ask for what comes next, save it, ask again.
+void copy_all(const Log& leader, Log& follower, uint64_t max_bytes = kPlenty) {
+    for (uint64_t next = follower.end_offset(); next < leader.end_offset();) {
+        const uint64_t before = next;
+        next = follower.append_copy(read_slice(leader.read(next, max_bytes).data));
+        if (next == before) throw std::runtime_error("copying made no progress");
+    }
+}
+
 void make_older(const fs::path& path, int seconds) {
     struct stat info{};
     ASSERT_EQ(::stat(path.c_str(), &info), 0);
@@ -402,6 +418,82 @@ TEST(LogRetention, LeftoverIndexFromAnInterruptedDeleteIsCleanedUp) {
 
 // A full disk must fail the append cleanly and leave the log usable. The limit
 // on file size stands in for the full disk; it needs its own process.
+// A follower's log holds the same bytes as the leader's. Only the files may
+// start at other offsets, because each server has its own segment size.
+TEST(LogCopy, IsTheSameByteForByte) {
+    const TempDir leader_dir;
+    Log leader(leader_dir.path(), small_segments());
+    append_values(leader, 0, 60);
+    std::vector<Record> special{make_record("", ""), make_record("v", "k")};
+    special[1].headers = {{"source", "web"}, {"empty", ""}};
+    special[1].timestamp_ms = 1'700'000'000'123;
+    leader.append(special);
+    ASSERT_GT(leader.segment_count(), 3u);
+
+    for (const uint64_t max_bytes : {uint64_t{1}, uint64_t{150}, kPlenty}) {
+        SCOPED_TRACE("max_bytes " + std::to_string(max_bytes));
+        const TempDir dir;
+        {
+            Log follower(dir.path(), small_segments(700));
+            copy_all(leader, follower, max_bytes);
+            EXPECT_EQ(follower.end_offset(), 62u);
+            EXPECT_EQ(read_all(follower, 0), read_all(leader, 0));
+        }
+        EXPECT_EQ(stored_bytes(dir.path()), stored_bytes(leader_dir.path()));
+        EXPECT_EQ(Log(dir.path(), small_segments(700)).end_offset(), 62u) << "after a restart";
+    }
+}
+
+TEST(LogCopy, ContinuesAfterARestartOfTheFollower) {
+    const TempDir leader_dir;
+    const TempDir dir;
+    Log leader(leader_dir.path(), small_segments());
+    for (int round = 1; round <= 5; ++round) {
+        append_values(leader, (round - 1) * 10, round * 10);
+        Log follower(dir.path(), small_segments());
+        copy_all(leader, follower, 200);
+        expect_values(follower, 0, round * 10);
+    }
+}
+
+TEST(LogCopy, WhatDoesNotContinueTheLogIsRefusedAndChangesNothing) {
+    const TempDir leader_dir;
+    const TempDir dir;
+    Log leader(leader_dir.path(), {});
+    append_values(leader, 0, 10);
+    const auto from = [&](uint64_t offset) { return read_slice(leader.read(offset, kPlenty).data); };
+
+    Log follower(dir.path(), {});
+    EXPECT_EQ(error_of([&] { follower.append_copy(from(3)); }), ErrorCode::kCorruptData) << "0 to 2 are missing";
+    EXPECT_EQ(follower.append_copy(from(0).substr(0, leader.read(0, 1).data.length)), 1u);
+    const std::string stored = stored_bytes(dir.path());
+    EXPECT_EQ(error_of([&] { follower.append_copy(from(0)); }), ErrorCode::kCorruptData) << "0 is there already";
+    EXPECT_EQ(error_of([&] { follower.append_copy(from(2)); }), ErrorCode::kCorruptData) << "1 is missing";
+    EXPECT_EQ(follower.append_copy(""), 1u);
+    EXPECT_EQ(follower.end_offset(), 1u);
+    EXPECT_EQ(stored_bytes(dir.path()), stored);
+
+    copy_all(leader, follower);  // nothing is broken: the right records still fit
+    expect_values(follower, 0, 10);
+}
+
+TEST(LogCopy, SavesTheGoodRecordsInFrontOfDamage) {
+    const TempDir leader_dir;
+    const TempDir dir;
+    Log leader(leader_dir.path(), {});
+    append_values(leader, 0, 10);
+    std::string bytes = read_slice(leader.read(0, kPlenty).data);
+    bytes[bytes.size() / 2] ^= 1;
+
+    Log follower(dir.path(), {});
+    const uint64_t next = follower.append_copy(bytes);
+    EXPECT_GT(next, 0u);
+    EXPECT_LT(next, 10u);
+    expect_values(follower, 0, static_cast<int>(next));
+    copy_all(leader, follower);
+    expect_values(follower, 0, 10);
+}
+
 TEST(LogErrors, FailedWriteIsUndone) {
     const TempDir dir;
     const pid_t child = ::fork();

@@ -109,4 +109,23 @@ std::vector<Record> decode_records(std::string_view buffer) {
     return records;
 }
 
+GoodStart good_start(std::string_view fetched, uint64_t next_offset) {
+    GoodStart good;
+    while (good.bytes < fetched.size()) {
+        const RecordCheck check = check_record(fetched.substr(good.bytes));
+        const uint64_t expected = next_offset + good.records;
+        const bool intact = check.status == RecordStatus::kOk;
+        if (intact && check.offset == expected) {
+            good.bytes += check.size;
+            ++good.records;
+            continue;
+        }
+        if (good.records > 0) break;
+        throw Error(ErrorCode::kCorruptData, intact ? "expected the record with offset " + std::to_string(expected) +
+                                                          " but got " + std::to_string(check.offset)
+                                                    : "the first record is cut off or damaged");
+    }
+    return good;
+}
+
 }  // namespace mk
