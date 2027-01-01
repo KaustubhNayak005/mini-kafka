@@ -24,6 +24,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string>
@@ -183,7 +184,9 @@ net::Server* g_server = nullptr;  // only set in the broker process
 // from that of the clients.
 class BrokerProcess {
 public:
-    BrokerProcess(const fs::path& dir, FsyncMode fsync, bool copy_instead_of_sendfile = false) {
+    BrokerProcess(const fs::path& dir, FsyncMode fsync, bool copy_instead_of_sendfile = false)
+        : BrokerProcess(options_for(dir, fsync), copy_instead_of_sendfile) {}
+    explicit BrokerProcess(const BrokerOptions& broker, bool copy_instead_of_sendfile = false) {
         int ends[2];
         if (::pipe2(ends, O_CLOEXEC) != 0) throw_errno("pipe");
         const UniqueFd from(ends[0]);
@@ -193,7 +196,7 @@ public:
         if (pid_ == 0) {
             try {
                 g_copy_instead_of_sendfile = copy_instead_of_sendfile;
-                serve(dir, fsync, to.get());
+                serve(broker, to.get());
             } catch (const std::exception& e) {
                 std::cerr << "broker: " << e.what() << '\n';
                 ::_exit(1);
@@ -212,6 +215,13 @@ public:
     BrokerProcess(const BrokerProcess&) = delete;
     BrokerProcess& operator=(const BrokerProcess&) = delete;
 
+    static BrokerOptions options_for(const fs::path& dir, FsyncMode fsync) {
+        BrokerOptions options;
+        options.data_dir = dir;
+        options.log.fsync = fsync;
+        return options;
+    }
+
     client::ClientOptions client() const { return options_; }
 
     double cpu_seconds() const {
@@ -222,10 +232,7 @@ public:
     }
 
 private:
-    static void serve(const fs::path& dir, FsyncMode fsync, int ready) {
-        BrokerOptions options;
-        options.data_dir = dir;
-        options.log.fsync = fsync;
+    static void serve(const BrokerOptions& options, int ready) {
         Broker broker(options);
         net::ServerOptions network;
         network.port = 0;
@@ -280,6 +287,21 @@ private:
 
     UniqueFd fd_;
 };
+
+// A new follower looks for topics twice a second. Measuring starts after that.
+void wait_until_it_copies(const BrokerProcess& follower, uint32_t partitions) {
+    client::Client client(follower.client());
+    const Clock::time_point deadline = Clock::now() + 10s;
+    while (true) {
+        try {
+            if (client.describe_topic("data").config.partitions == partitions) break;
+        } catch (const Error&) {
+            if (Clock::now() > deadline) throw;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    std::this_thread::sleep_for(50ms);  // its first request to the leader
+}
 
 // 2. Zero copy: what does sendfile() save compared to reading the file and
 //    sending the bytes?
@@ -437,6 +459,63 @@ void recovery(const fs::path& parent) {
     }
 }
 
+// 6. Followers: what does it cost to have one, and to wait for it?
+void followers(const fs::path& parent) {
+    constexpr uint32_t kProducers = 4;
+    struct Setup {
+        const char* name;
+        size_t followers;
+        uint32_t wait_for;
+    };
+    constexpr Setup kSetups[] = {
+        {"no follower", 0, 0}, {"not waiting", 1, 0}, {"waiting for 1", 1, 1}, {"waiting for 2", 2, 2}};
+    std::puts("run,batch,fsync,setup,messages_per_s,p50_ms,p99_ms");
+    for (int run = 1; run <= kRuns; ++run) {
+        for (const size_t batch : {1, 10, 100, 1000}) {
+            for (const FsyncMode fsync : {FsyncMode::kAlways, FsyncMode::kNever}) {
+                for (const Setup& setup : kSetups) {
+                    const Folder folder(parent);
+                    BrokerOptions options = BrokerProcess::options_for(folder.path() / "leader", fsync);
+                    options.wait_for_followers = setup.wait_for;
+                    const BrokerProcess leader(options);
+                    client::Client client(leader.client());
+                    protocol::TopicConfig config;
+                    config.partitions = kProducers;
+                    client.create_topic("data", config);
+                    std::vector<std::unique_ptr<BrokerProcess>> copies;
+                    for (size_t i = 0; i < setup.followers; ++i) {
+                        BrokerOptions follower = BrokerProcess::options_for(folder.path() / std::to_string(i), fsync);
+                        follower.follow = LeaderAddress{"127.0.0.1", leader.client().port};
+                        copies.push_back(std::make_unique<BrokerProcess>(follower));
+                    }
+                    for (const auto& copy : copies) wait_until_it_copies(*copy, kProducers);
+
+                    std::mutex mutex;
+                    std::vector<double> latencies;
+                    const Clock::time_point start = Clock::now();
+                    run_threads(kProducers, [&](size_t producer) {
+                        client::Client own(leader.client());
+                        std::vector<double> mine;
+                        while (Clock::now() - start < kRunTime) {
+                            const Clock::time_point sent = Clock::now();
+                            own.produce("data", static_cast<uint32_t>(producer), messages(batch, 100));
+                            mine.push_back(seconds(Clock::now() - sent) * 1000);
+                        }
+                        std::lock_guard lock(mutex);
+                        latencies.insert(latencies.end(), mine.begin(), mine.end());
+                    });
+                    const double took = seconds(Clock::now() - start);
+                    std::printf("%d,%zu,%s,%s,%.0f,%.3f,%.3f\n", run, batch,
+                                std::string(fsync_mode_name(fsync)).c_str(), setup.name,
+                                static_cast<double>(latencies.size() * batch) / took, percentile(latencies, 0.5),
+                                percentile(latencies, 0.99));
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
+}
+
 struct Experiment {
     const char* name;
     void (*run)(const fs::path&);
@@ -449,6 +528,7 @@ constexpr Experiment kExperiments[] = {
     {"batches", batches, "messages per request"},
     {"sparse-index", sparse_index, "distance between index entries"},
     {"recovery", recovery, "starting after a crash, with and without segments"},
+    {"followers", followers, "having followers, and waiting for them"},
 };
 
 }  // namespace

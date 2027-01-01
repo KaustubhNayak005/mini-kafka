@@ -1,0 +1,49 @@
+run,batch,fsync,setup,messages_per_s,p50_ms,p99_ms
+1,1,always,no follower,1051,3.532,7.581
+1,1,always,waiting for 1,380,9.850,38.788
+1,1,never,no follower,29572,0.117,0.265
+1,1,never,waiting for 1,12806,0.307,0.508
+1,10,always,no follower,8439,4.904,7.038
+1,10,always,waiting for 1,2707,14.594,20.676
+1,10,never,no follower,298865,0.126,0.250
+1,10,never,waiting for 1,121323,0.313,0.698
+1,100,always,no follower,77169,5.019,8.807
+1,100,always,waiting for 1,21925,17.704,43.598
+1,100,never,no follower,1613492,0.140,0.307
+1,100,never,waiting for 1,1055765,0.357,0.812
+1,1000,always,no follower,684078,5.500,12.222
+1,1000,always,waiting for 1,211482,17.608,49.894
+1,1000,never,no follower,4560519,0.520,0.996
+1,1000,never,waiting for 1,2061631,1.031,3.082
+2,1,always,no follower,872,4.197,8.893
+2,1,always,waiting for 1,370,10.087,22.598
+2,1,never,no follower,30213,0.114,0.268
+2,1,never,waiting for 1,12892,0.304,0.530
+2,10,always,no follower,10218,3.567,6.273
+2,10,always,waiting for 1,2618,14.709,43.054
+2,10,never,no follower,292422,0.127,0.279
+2,10,never,waiting for 1,123092,0.308,0.787
+2,100,always,no follower,82033,4.875,8.203
+2,100,always,waiting for 1,22548,16.544,45.686
+2,100,never,no follower,2104640,0.140,0.362
+2,100,never,waiting for 1,1026431,0.364,0.907
+2,1000,always,no follower,857781,4.180,10.921
+2,1000,always,waiting for 1,225635,17.678,33.695
+2,1000,never,no follower,4592719,0.506,1.204
+2,1000,never,waiting for 1,1928178,1.048,4.599
+3,1,always,no follower,1125,3.265,7.115
+3,1,always,waiting for 1,390,10.175,14.250
+3,1,never,no follower,30060,0.114,0.270
+3,1,never,waiting for 1,12696,0.306,0.566
+3,10,always,no follower,7406,5.202,8.711
+3,10,always,waiting for 1,2634,14.703,27.621
+3,10,never,no follower,294721,0.125,0.290
+3,10,never,waiting for 1,125979,0.303,0.678
+3,100,always,no follower,81045,4.707,8.072
+3,100,always,waiting for 1,22932,16.911,45.886
+3,100,never,no follower,1757564,0.139,0.326
+3,100,never,waiting for 1,1063590,0.356,0.906
+3,1000,always,no follower,1017069,3.542,8.948
+3,1000,always,waiting for 1,221469,17.701,33.984
+3,1000,never,no follower,4275930,0.516,1.220
+3,1000,never,waiting for 1,1881856,1.018,4.911
